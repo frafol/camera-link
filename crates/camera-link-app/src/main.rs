@@ -28,8 +28,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Camera Link")
-            .with_inner_size([1060.0, 720.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_inner_size([1120.0, 780.0])
+            .with_min_inner_size([640.0, 500.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -82,12 +82,14 @@ struct App {
     update_rx: Option<std::sync::mpsc::Receiver<Result<Option<update::UpdateInfo>, String>>>,
     update_download_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     verified_installer: Option<std::path::PathBuf>,
-    obs_clients: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+    obs_clients: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::SyncSender<Vec<u8>>>>>,
     i18n: i18n::I18n,
     obs_status: Option<String>,
     obs_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     adb_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     driver_waiting: bool,
+    scan_rx: Option<std::sync::mpsc::Receiver<Result<Vec<UsbCandidate>, String>>>,
+    connect_rx: Option<std::sync::mpsc::Receiver<Result<LinkSession, String>>>,
 }
 
 impl App {
@@ -121,48 +123,112 @@ impl App {
             obs_rx: None,
             adb_rx: None,
             driver_waiting: false,
+            scan_rx: None,
+            connect_rx: None,
         }
     }
 
     fn scan(&mut self) {
+        if self.scan_rx.is_some()
+            || self.phase == Phase::Connecting
+            || self.phase == Phase::Streaming
+        {
+            return;
+        }
         self.phase = Phase::Scanning;
         self.error = None;
-        match aoa::scan() {
-            Ok(candidates) => {
-                self.status = if candidates.is_empty() {
-                    "No phone found. Use a data cable and unlock the phone.".into()
-                } else {
-                    format!("Found {} device(s).", candidates.len())
-                };
-                self.candidates = candidates;
-            }
-            Err(error) => self.error = Some(error),
-        }
-        self.phase = Phase::Idle;
+        self.status = "Scanning USB devices…".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.scan_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(aoa::scan());
+        });
     }
 
     fn connect_aoa(&mut self, candidate: UsbCandidate) {
+        if self.connect_rx.is_some()
+            || self.phase == Phase::Connecting
+            || self.phase == Phase::Streaming
+        {
+            return;
+        }
         self.error = None;
         self.phase = Phase::Connecting;
-        self.status = "Switching the phone into accessory mode…".into();
-        match aoa::connect(candidate) {
-            Ok(session) => self.session = Some(session),
-            Err(error) => {
-                self.error = Some(error);
-                self.phase = Phase::Idle;
-            }
-        }
+        self.status = format!("Connecting to {} over USB…", candidate.name);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.connect_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(aoa::connect(candidate));
+        });
     }
 
     fn connect_adb(&mut self) {
+        if self.connect_rx.is_some()
+            || self.phase == Phase::Connecting
+            || self.phase == Phase::Streaming
+        {
+            return;
+        }
         self.error = None;
         self.phase = Phase::Connecting;
         self.status = "Connecting through ADB fallback…".into();
-        match adb::connect(8765) {
-            Ok(session) => self.session = Some(session),
-            Err(error) => {
-                self.error = Some(error);
-                self.phase = Phase::Idle;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.connect_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(adb::connect(8765));
+        });
+    }
+
+    fn poll_usb_operations(&mut self) {
+        if let Some(rx) = &self.scan_rx {
+            match rx.try_recv() {
+                Ok(Ok(candidates)) => {
+                    self.scan_rx = None;
+                    self.candidates = candidates;
+                    self.phase = Phase::Idle;
+                    self.status = if self.candidates.is_empty() {
+                        "No phone found. Check that the cable supports data and unlock the phone."
+                            .into()
+                    } else {
+                        format!(
+                            "Found {} USB device(s). Select your phone to connect.",
+                            self.candidates.len()
+                        )
+                    };
+                }
+                Ok(Err(error)) => {
+                    self.scan_rx = None;
+                    self.phase = Phase::Idle;
+                    self.error = Some(format!("USB scan failed: {error}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.scan_rx = None;
+                    self.phase = Phase::Idle;
+                    self.error = Some("USB scan stopped unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.connect_rx {
+            match rx.try_recv() {
+                Ok(Ok(session)) => {
+                    self.connect_rx = None;
+                    self.session = Some(session);
+                }
+                Ok(Err(error)) => {
+                    self.connect_rx = None;
+                    self.phase = Phase::Idle;
+                    self.error = Some(error);
+                    self.status =
+                        "Connection failed. Check the phone prompt and USB cable, then retry."
+                            .into();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.connect_rx = None;
+                    self.phase = Phase::Idle;
+                    self.error = Some("Connection attempt stopped unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -171,6 +237,12 @@ impl App {
         self.session = None;
         self.transport = None;
         self.phase = Phase::Idle;
+        self.decoder = None;
+        self.texture = None;
+        self.sps_pps.clear();
+        self.frame_size = (0, 0);
+        self.stream_fps = 0;
+        self.measured_fps = 0.0;
         self.status = "Disconnected.".into();
     }
 
@@ -196,6 +268,7 @@ impl App {
                     self.transport = Some(kind);
                     self.device_name = device_name;
                     self.phase = Phase::Streaming;
+                    self.section = Section::Preview;
                     self.status =
                         "Connected. Start LIVE on the phone if the picture is black.".into();
                     if let Some(session) = &self.session {
@@ -208,19 +281,28 @@ impl App {
                     self.session = None;
                     self.transport = None;
                     self.phase = Phase::Idle;
+                    self.decoder = None;
+                    self.texture = None;
                     return;
                 }
                 LinkEvent::Error(error) => {
                     self.error = Some(error);
                     self.session = None;
+                    self.transport = None;
                     self.phase = Phase::Idle;
+                    self.decoder = None;
+                    self.texture = None;
                     return;
                 }
             }
         }
         if channel_closed {
             self.session = None;
+            self.transport = None;
             self.phase = Phase::Idle;
+            self.decoder = None;
+            self.texture = None;
+            self.status = "Connection closed.".into();
         }
     }
 
@@ -229,10 +311,10 @@ impl App {
         if matches!(packet, Packet::Config { .. } | Packet::Frame { .. }) {
             let message = encode_message(&packet);
             if let Ok(mut clients) = self.obs_clients.lock() {
-                clients.retain_mut(|client| {
-                    use std::io::Write;
-                    client.write_all(&message).is_ok()
-                });
+                // Never let a slow OBS pipe stall USB decoding or the UI.
+                // Each receiver gets a short bounded queue; lagging clients
+                // are disconnected rather than accumulating seconds of delay.
+                clients.retain(|client| client.try_send(message.clone()).is_ok());
             }
         }
         match packet {
@@ -300,9 +382,22 @@ impl App {
 
     fn poll_update(&mut self) {
         if let Some(rx) = &self.update_rx {
-            if let Ok(Ok(found)) = rx.try_recv() {
-                self.update = found;
-                self.update_rx = None;
+            match rx.try_recv() {
+                Ok(Ok(found)) => {
+                    self.update = found;
+                    self.update_rx = None;
+                }
+                Ok(Err(error)) => {
+                    // Update checks are best effort; surface a quiet status so
+                    // the user can distinguish "no update" from network failure.
+                    self.status = format!("Could not check for updates: {error}");
+                    self.update_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                    self.status = "Update check stopped unexpectedly.".into();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.update_download_rx {
@@ -341,13 +436,17 @@ impl eframe::App for App {
         ctx.set_theme(egui::Theme::Dark);
         self.i18n.poll();
         self.poll_obs_plugin();
+        self.poll_usb_operations();
         self.poll_driver_result();
         self.poll_adb_download();
         self.check_update();
         self.poll_update();
         self.poll_session(ctx);
-        if self.phase == Phase::Streaming || self.phase == Phase::Connecting {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if self.phase == Phase::Streaming
+            || self.phase == Phase::Connecting
+            || self.phase == Phase::Scanning
+        {
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
 
         let panel = egui::Frame::new()
@@ -361,7 +460,9 @@ impl eframe::App for App {
                 ui.add_space(side);
                 ui.vertical(|ui| {
                     ui.set_width(content_width);
-                    self.content(ctx, ui);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.content(ctx, ui));
                 });
             });
         });
@@ -371,7 +472,7 @@ impl eframe::App for App {
 impl App {
     fn content(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         // Top navigation, Epic-launcher inspired: dark bar, pill tabs.
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("CAMERA LINK")
                     .strong()
@@ -470,7 +571,7 @@ impl App {
                     ui.label(
                         egui::RichText::new(self.i18n.t("Updates"))
                             .strong()
-                            .size(18.0),
+                            .size(20.0),
                     );
                     ui.add_space(6.0);
                     ui.label(format!(
@@ -478,30 +579,86 @@ impl App {
                         self.i18n.t("Installed version"),
                         env!("CARGO_PKG_VERSION")
                     ));
-                    ui.label(
-                        egui::RichText::new(
-                            "Updates come from GitHub releases: the installer is downloaded and its SHA-256 verified before it can be opened.",
-                        )
-                        .color(theme::ON_SURFACE_VARIANT),
-                    );
-                    if self.update.is_none() {
-                        ui.add_space(6.0);
-                        ui.label(self.i18n.t("No update available right now."));
+                    ui.label(egui::RichText::new(
+                        "Camera Link checks GitHub Releases in the background. Downloads are verified against SHA-256 before the installer can be opened."
+                    ).color(theme::ON_SURFACE_VARIANT));
+                    ui.add_space(12.0);
+                    let update_info = self.update.clone();
+                    match update_info.as_ref() {
+                        Some(update) => {
+                            ui.label(
+                                egui::RichText::new(format!("Version {} is available", update.tag))
+                                    .strong()
+                                    .size(18.0),
+                            );
+                            if !update.notes.is_empty() {
+                                ui.label(&update.notes);
+                            }
+                            if update.asset_url.is_some() && update.checksums_url.is_some() {
+                                if self.update_download_rx.is_some() {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label("Downloading and verifying…");
+                                    });
+                                } else if let Some(path) = &self.verified_installer {
+                                    ui.label(format!("Verified installer: {}", path.display()));
+                                    if theme::filled_button(ui, "Open verified installer").clicked()
+                                    {
+                                        if let Err(error) = open_url(&path.to_string_lossy()) {
+                                            self.error =
+                                                Some(format!("Could not open installer: {error}"));
+                                        }
+                                    }
+                                } else if theme::filled_button(ui, "Download & verify SHA-256")
+                                    .clicked()
+                                {
+                                    self.download_update();
+                                }
+                            } else {
+                                ui.label("This release has no installer for your platform.");
+                            }
+                            if ui.button("Release notes on GitHub").clicked() {
+                                let _ = open_url(&update.url);
+                            }
+                        }
+                        None if self.update_rx.is_some() => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Checking for updates…");
+                            });
+                        }
+                        None => {
+                            if self.status.starts_with("Could not check for updates:") {
+                                ui.colored_label(theme::ERROR, &self.status);
+                            } else {
+                                ui.label("No update available right now.");
+                            }
+                            if ui.button("Open latest release").clicked() {
+                                let _ = open_url(
+                                    "https://github.com/frafol/camera-link/releases/latest",
+                                );
+                            }
+                        }
+                    }
+                    if let Some(error) = &self.error {
+                        ui.colored_label(theme::ERROR, error);
                     }
                 });
-                if self.update.is_none() {
-                    return;
-                }
+                return;
             }
             Section::Preview if self.phase != Phase::Streaming => {
                 theme::card(ui, |ui| {
                     ui.label(
                         egui::RichText::new(self.i18n.t("Preview"))
                             .strong()
-                            .size(18.0),
+                            .size(20.0),
                     );
                     ui.add_space(6.0);
-                    ui.label("Connect the phone from the Devices section and start streaming: the preview will appear here.");
+                    ui.label("No live video yet. Connect your phone, open Camera → LIVE → USB (Camera Link), then start transmission.");
+                    ui.add_space(8.0);
+                    if theme::filled_button(ui, "Go to devices").clicked() {
+                        self.section = Section::Devices;
+                    }
                 });
                 return;
             }
@@ -602,41 +759,6 @@ impl App {
             theme::ON_SURFACE_VARIANT,
         );
         ui.add_space(14.0);
-        if self.update.is_some() {
-            let tag = self
-                .update
-                .as_ref()
-                .map(|u| u.tag.clone())
-                .unwrap_or_default();
-            let has_installer = self
-                .update
-                .as_ref()
-                .map(|u| u.asset_url.is_some() && u.checksums_url.is_some())
-                .unwrap_or(false);
-            theme::card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format!("Update {tag} is available."));
-                    if has_installer
-                        && self.update_download_rx.is_none()
-                        && self.verified_installer.is_none()
-                        && theme::filled_button(ui, "Download & verify SHA-256").clicked()
-                    {
-                        self.download_update();
-                    }
-                    if let Some(path) = &self.verified_installer {
-                        if theme::filled_button(ui, "Open verified installer").clicked() {
-                            let _ = open_url(&path.to_string_lossy());
-                        }
-                    }
-                    if ui.button("Release notes").clicked() {
-                        if let Some(update) = &self.update {
-                            let _ = open_url(&update.url);
-                        }
-                    }
-                });
-            });
-        }
-        ui.add_space(8.0);
 
         ui.horizontal(|ui| {
             let streaming = self.phase == Phase::Streaming;
@@ -659,31 +781,54 @@ impl App {
             ui.label(&self.status);
         });
         if let Some(error) = &self.error {
-            ui.colored_label(theme::ERROR, error);
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(0x35, 0x1C, 0x1D))
+                .corner_radius(egui::CornerRadius::same(14))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("!")
+                                .color(theme::ERROR)
+                                .strong()
+                                .size(18.0),
+                        );
+                        ui.colored_label(theme::ERROR, error);
+                    });
+                });
         }
         ui.add_space(8.0);
 
-        if self.phase == Phase::Streaming {
+        if self.phase == Phase::Streaming && self.section == Section::Preview {
             if let Some(texture) = &self.texture {
                 let available = ui.available_size();
                 let size = texture.size_vec2();
-                let scale = (available.x / size.x).min((available.y - 90.0) / size.y);
-                ui.image((texture.id(), size * scale.max(0.05)));
+                let max_height = (available.y - 110.0).max(120.0);
+                let scale = (available.x / size.x).min(max_height / size.y).max(0.01);
+                egui::Frame::new()
+                    .fill(egui::Color32::BLACK)
+                    .corner_radius(egui::CornerRadius::same(18))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.centered_and_justified(|ui| {
+                            ui.image((texture.id(), size * scale));
+                        });
+                    });
             } else {
                 theme::card(ui, |ui| {
-                    ui.label(
-                        "Waiting for the first frame. On the phone, open LIVE and choose USB.",
-                    );
+                    ui.label("Connected — waiting for the first frame. On the phone, open LIVE and start USB transmission.");
                 });
             }
             ui.horizontal(|ui| {
                 ui.label(format!(
-                    "{} · {}x{} · target {} FPS · decoded {:.0} FPS",
+                    "{} · {} · {}×{} · target {} FPS · decoded {:.0} FPS · {} frames",
                     self.device_name,
+                    self.transport.map(TransportKind::label).unwrap_or("USB"),
                     self.frame_size.0,
                     self.frame_size.1,
                     self.stream_fps,
-                    self.measured_fps
+                    self.measured_fps,
+                    self.frames_decoded
                 ));
                 if ui.button("Disconnect").clicked() {
                     self.disconnect();
@@ -691,8 +836,87 @@ impl App {
             });
             return;
         }
+        if self.phase == Phase::Streaming {
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("●")
+                            .color(egui::Color32::from_rgb(0x80, 0xE6, 0xA2))
+                            .size(18.0),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} is connected", self.device_name))
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {}×{} · {:.0} FPS",
+                                self.transport.map(TransportKind::label).unwrap_or("USB"),
+                                self.frame_size.0,
+                                self.frame_size.1,
+                                self.measured_fps
+                            ))
+                            .color(theme::ON_SURFACE_VARIANT),
+                        );
+                    });
+                    if theme::filled_button(ui, "Open preview").clicked() {
+                        self.section = Section::Preview;
+                    }
+                    if ui.button("Disconnect").clicked() {
+                        self.disconnect();
+                    }
+                });
+            });
+            if self.section == Section::Devices {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("Your camera is ready.")
+                        .strong()
+                        .size(20.0),
+                );
+                ui.label("The live view is available in Preview or as a source in OBS.");
+            }
+            return;
+        }
 
-        ui.columns(3, |columns| {
+        let compact = ui.available_width() < 760.0;
+        if compact {
+            let steps = [
+                    ("1", "Connect the cable",
+                     "Plug the phone into this computer. USB debugging stays off; the phone will ask to allow the Camera Link accessory."),
+                    ("2", "Start LIVE on the phone",
+                     "Open Camera, choose LIVE, then USB (Camera Link). Follow the tutorial on the phone."),
+                    ("3", "Watch here or in OBS",
+                     "Add the Camera Link source in OBS, or keep this window open for the preview."),
+                ];
+            for (number, title, body) in steps {
+                theme::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(number)
+                                .color(theme::PRIMARY)
+                                .size(22.0)
+                                .strong(),
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(self.i18n.t(title))
+                                    .strong()
+                                    .size(17.0)
+                                    .color(theme::ON_SURFACE),
+                            );
+                            ui.label(
+                                egui::RichText::new(self.i18n.t(body))
+                                    .color(theme::ON_SURFACE_VARIANT)
+                                    .size(15.0),
+                            );
+                        });
+                    });
+                });
+            }
+        } else {
+            ui.columns(3, |columns| {
                 let steps = [
                     ("1", "Connect the cable",
                      "Plug the phone into this computer. USB debugging stays off; the phone will ask to allow the Camera Link accessory."),
@@ -703,43 +927,75 @@ impl App {
                 ];
                 for (column, (number, title, body)) in columns.iter_mut().zip(steps) {
                     theme::card(column, |ui| {
-                        ui.label(
-                            egui::RichText::new(number)
-                                .color(theme::PRIMARY)
-                                .size(22.0)
-                                .strong(),
-                        );
+                        ui.label(egui::RichText::new(number).color(theme::PRIMARY).size(22.0).strong());
                         ui.label(egui::RichText::new(self.i18n.t(title)).strong().size(17.0).color(theme::ON_SURFACE));
-                        ui.label(
-                            egui::RichText::new(self.i18n.t(body))
-                                .color(theme::ON_SURFACE_VARIANT)
-                                .size(15.5),
-                        );
+                        ui.label(egui::RichText::new(self.i18n.t(body)).color(theme::ON_SURFACE_VARIANT).size(15.0));
                     });
                 }
             });
+        }
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            if theme::filled_button(ui, self.i18n.t("Scan for phone")).clicked() {
+            let scan_label = if self.phase == Phase::Scanning {
+                "Scanning…"
+            } else {
+                "Scan for phone"
+            };
+            if ui
+                .add_enabled(
+                    self.phase != Phase::Scanning
+                        && self.phase != Phase::Connecting
+                        && self.phase != Phase::Streaming,
+                    egui::Button::new(
+                        egui::RichText::new(self.i18n.t(scan_label))
+                            .strong()
+                            .color(theme::ON_PRIMARY),
+                    )
+                    .fill(theme::PRIMARY)
+                    .corner_radius(egui::CornerRadius::same(20))
+                    .min_size(egui::vec2(160.0, 44.0)),
+                )
+                .clicked()
+            {
                 self.scan();
             }
-            if ui.button(self.i18n.t("Use ADB fallback instead")).clicked() {
-                if adb::adb_available() {
-                    self.connect_adb();
-                } else {
-                    self.status = "Downloading Android platform-tools from Google…".into();
-                    self.error = None;
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    self.adb_rx = Some(rx);
-                    std::thread::spawn(move || {
-                        let _ = tx.send(download_platform_tools());
-                    });
-                }
+            if ui
+                .add_enabled(
+                    self.phase != Phase::Connecting
+                        && self.phase != Phase::Streaming
+                        && self.adb_rx.is_none(),
+                    egui::Button::new(self.i18n.t("Use ADB fallback instead")),
+                )
+                .clicked()
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.adb_rx = Some(rx);
+                self.status = "Checking Android platform-tools…".into();
+                self.error = None;
+                std::thread::spawn(move || {
+                    let result = if adb::adb_available() {
+                        Ok(adb::adb_program().into())
+                    } else {
+                        download_platform_tools()
+                    };
+                    let _ = tx.send(result);
+                });
             }
         });
         ui.add_space(8.0);
 
+        if self.candidates.is_empty() && self.phase != Phase::Scanning {
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("USB").size(22.0).color(theme::PRIMARY).strong());
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("No phone detected yet").strong());
+                        ui.label(egui::RichText::new("Unlock the phone, use a USB data cable, then scan again. If Windows cannot access the accessory interface, install the WinUSB driver once.").color(theme::ON_SURFACE_VARIANT));
+                    });
+                });
+            });
+        }
         let candidates = self.candidates.clone();
         for candidate in candidates {
             theme::card(ui, |ui| {
@@ -764,7 +1020,19 @@ impl App {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::filled_button(ui, self.i18n.t("Connect")).clicked() {
+                        if ui
+                            .add_enabled(
+                                self.phase != Phase::Connecting && self.phase != Phase::Streaming,
+                                egui::Button::new(
+                                    egui::RichText::new(self.i18n.t("Connect"))
+                                        .strong()
+                                        .color(theme::ON_PRIMARY),
+                                )
+                                .fill(theme::PRIMARY)
+                                .corner_radius(egui::CornerRadius::same(20)),
+                            )
+                            .clicked()
+                        {
                             self.connect_aoa(candidate.clone());
                         }
                         if candidate.needs_driver_setup
@@ -813,52 +1081,104 @@ fn open_url(url: &str) -> std::io::Result<()> {
 
 /// Local socket the OBS plugin connects to (127.0.0.1:8766). The desktop app
 /// owns USB; OBS only receives the republished packet stream.
-fn spawn_obs_republisher() -> std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>> {
+fn spawn_obs_republisher(
+) -> std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::SyncSender<Vec<u8>>>>> {
     let clients = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let shared = clients.clone();
     std::thread::spawn(move || {
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 8766)) {
-            for stream in listener.incoming().flatten() {
-                let _ = stream.set_nodelay(true);
-                if let Ok(mut list) = shared.lock() {
-                    list.push(stream);
-                }
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", 8766)) {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("Camera Link OBS socket unavailable: {error}");
+                return;
             }
+        };
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_nodelay(true);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+            if let Ok(mut list) = shared.lock() {
+                list.push(tx);
+            }
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let mut stream = stream;
+                while let Ok(message) = rx.recv() {
+                    if stream.write_all(&message).is_err() {
+                        break;
+                    }
+                }
+            });
         }
     });
     clients
 }
 
 fn install_driver(vid_hex: &str, pid_hex: &str) -> i32 {
-    // Elevated helper: download Zadig (libwdi's official tool) and launch it.
-    // Zadig installs the WinUSB driver; the user selects the phone/accessory
-    // device and clicks "Replace Driver" / "Install WCID Driver".
+    // This helper runs elevated. Never execute a cached or freshly downloaded
+    // installer unless its checksum is published by the upstream GitHub API.
     let _ = (vid_hex, pid_hex);
-    let zadig = std::env::temp_dir().join("zadig-2.9.exe");
-    let downloaded = zadig.exists()
-        || ureq::get("https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe")
-            .timeout(std::time::Duration::from_secs(60))
-            .call()
-            .and_then(|response| {
-                let mut bytes = Vec::new();
-                response
-                    .into_reader()
-                    .read_to_end(&mut bytes)
-                    .map_err(ureq::Error::from)?;
-                std::fs::write(&zadig, bytes).map_err(ureq::Error::from)
+    let installer_name = "zadig-2.9.exe";
+    let result = (|| -> Result<std::path::PathBuf, String> {
+        let release: serde_json::Value =
+            ureq::get("https://api.github.com/repos/pbatard/libwdi/releases/tags/v1.5.1")
+                .set("Accept", "application/vnd.github+json")
+                .set("User-Agent", "Camera-Link-DriverSetup")
+                .timeout(Duration::from_secs(20))
+                .call()
+                .map_err(|error| format!("could not verify the Zadig release: {error}"))?
+                .into_json()
+                .map_err(|error| format!("invalid Zadig release metadata: {error}"))?;
+        let asset = release["assets"]
+            .as_array()
+            .and_then(|assets| {
+                assets
+                    .iter()
+                    .find(|asset| asset["name"].as_str() == Some(installer_name))
             })
-            .is_ok();
-    let (ok, report) = if downloaded {
-        match std::process::Command::new(&zadig).spawn() {
+            .ok_or("the verified Zadig installer is not listed in the upstream release")?;
+        let url = asset["browser_download_url"]
+            .as_str()
+            .ok_or("the Zadig download URL is missing")?;
+        let digest = asset["digest"]
+            .as_str()
+            .and_then(|value| value.strip_prefix("sha256:"))
+            .ok_or(
+                "GitHub does not publish a SHA-256 digest for this Zadig asset; refusing to run it",
+            )?
+            .to_ascii_lowercase();
+
+        let mut bytes = Vec::new();
+        ureq::get(url)
+            .set("User-Agent", "Camera-Link-DriverSetup")
+            .timeout(Duration::from_secs(60))
+            .call()
+            .map_err(|error| format!("Zadig download failed: {error}"))?
+            .into_reader()
+            .take(128 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.is_empty() || bytes.len() > 128 * 1024 * 1024 {
+            return Err("Zadig installer size is invalid".into());
+        }
+        use sha2::Digest;
+        let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if actual != digest {
+            return Err("Zadig SHA-256 mismatch; the installer was discarded".into());
+        }
+        let path = std::env::temp_dir().join(installer_name);
+        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        Ok(path)
+    })();
+
+    let (ok, report) = match result {
+        Ok(zadig) => match std::process::Command::new(&zadig).spawn() {
             Ok(_) => (
                 true,
-                "Zadig opened. Select the phone (or 18D1:2D00 accessory), choose WinUSB,                  click Replace/Install Driver, then reconnect the cable."
-                    .to_string(),
+                "Zadig opened after SHA-256 verification. Select the phone/accessory, choose WinUSB, click Replace/Install Driver, then reconnect the cable.".to_string(),
             ),
-            Err(e) => (false, format!("could not launch Zadig: {e}")),
-        }
-    } else {
-        (false, "Zadig download failed".to_string())
+            Err(error) => (false, format!("could not launch verified Zadig: {error}")),
+        },
+        Err(error) => (false, error),
     };
     let _ = std::fs::write(
         driver_result_path(),

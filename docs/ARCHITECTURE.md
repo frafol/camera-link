@@ -64,3 +64,20 @@ interface; the OBS plugin is a thin receiver/decoder.
 - AOA bulk throughput depends on the phone's USB speed (USB 2.0 phones cap
   around 30–40 MB/s, enough for the current bitrate ladder).
 - Video only for now, like the existing USB mode; audio stays Wi-Fi/WebRTC.
+
+
+## Reliability and UI notes
+
+- USB enumeration and transport startup run on worker threads. The egui thread
+  only polls their result channels, so device probing and AOA re-enumeration do
+  not block navigation or repaint.
+- Dropping a transport session closes its control channel; the AOA and ADB
+  workers exit instead of polling forever after a disconnect.
+- The ADB WebSocket reader validates server frame shape and size, handles
+  continuation frames and ping/close control frames, and rejects malformed
+  protocol messages before decoding H.264 packets.
+- Installer downloads are size-limited, checksum-verified before writing, and
+  finalized via a temporary file so an interrupted download cannot appear as
+  a completed installer.
+- Preview, OBS, Updates, and Settings are separate views; the app adapts the
+  connection cards to narrow windows.

@@ -122,9 +122,12 @@ pub fn download_and_verify(update: &UpdateInfo) -> Result<PathBuf, String> {
     let mut bytes = Vec::new();
     response
         .into_reader()
-        .take(1024 * 1024 * 1024)
+        .take(1024 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
+    if bytes.len() > 1024 * 1024 * 1024 {
+        return Err("installer exceeds the 1 GiB download limit".into());
+    }
 
     let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(&expected) {
@@ -134,8 +137,26 @@ pub fn download_and_verify(update: &UpdateInfo) -> Result<PathBuf, String> {
         ));
     }
 
+    // Write to a sibling temporary file and rename only after the complete
+    // verified contents are on disk; never leave a partial installer that
+    // could be mistaken for a successful download after interruption.
     let path = std::env::temp_dir().join(asset_name);
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    let temporary = path.with_extension(format!(
+        "{}.download",
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("bin")
+    ));
+    std::fs::write(&temporary, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|error| format!("could not replace previous installer: {error}"))?;
+    }
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("could not finalize verified installer: {error}"));
+    }
     Ok(path)
 }
 

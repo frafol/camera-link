@@ -25,7 +25,8 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_fill = SURFACE_CONTAINER;
     visuals.widgets.inactive.bg_fill = SURFACE_CONTAINER;
     visuals.widgets.inactive.fg_stroke.color = ON_SURFACE;
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x2E, 0x2E, 0x38);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x34, 0x34, 0x40);
+    visuals.widgets.hovered.fg_stroke.color = ON_SURFACE;
     visuals.widgets.active.bg_fill = PRIMARY;
     visuals.widgets.active.fg_stroke.color = ON_PRIMARY;
     visuals.selection.bg_fill = PRIMARY;
@@ -43,8 +44,10 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.item_spacing = egui::vec2(12.0, 10.0);
     style.spacing.button_padding = egui::vec2(20.0, 12.0);
+    style.spacing.interact_size = egui::vec2(40.0, 40.0);
+    style.spacing.combo_width = 220.0;
     // Readable type scale: nothing in the UI goes below 14pt.
     use egui::{FontFamily, FontId, TextStyle};
     style.text_styles = [
@@ -75,7 +78,7 @@ pub fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R)
     egui::Frame::new()
         .fill(SURFACE_CONTAINER)
         .corner_radius(egui::CornerRadius::same(20))
-        .inner_margin(egui::Margin::same(16))
+        .inner_margin(egui::Margin::same(18))
         .show(ui, add_contents)
         .inner
 }

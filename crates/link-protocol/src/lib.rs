@@ -190,7 +190,8 @@ impl MessageDecoder {
         if self.buffer.len() < 4 + len {
             return Ok(None);
         }
-        let payload: Vec<u8> = self.buffer.drain(..4 + len).skip(4).collect();
+        let payload = self.buffer[4..4 + len].to_vec();
+        self.buffer.drain(..4 + len);
         decode_packet(&payload).map(Some)
     }
 }
@@ -248,5 +249,44 @@ mod tests {
             decoder.next_packet(),
             Err(ProtocolError::PacketTooLarge(_))
         ));
+    }
+    #[test]
+    fn decoder_handles_multiple_messages_with_large_payloads() {
+        let first = Packet::Frame {
+            key: true,
+            pts_us: 4,
+            data: vec![7; 4096],
+        };
+        let second = Packet::SetBitrate(12_000_000);
+        let mut bytes = encode_message(&first);
+        bytes.extend_from_slice(&encode_message(&second));
+        let mut decoder = MessageDecoder::new();
+        decoder.feed(&bytes);
+        assert_eq!(decoder.next_packet().unwrap(), Some(first));
+        assert_eq!(decoder.next_packet().unwrap(), Some(second));
+        assert_eq!(decoder.next_packet().unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_empty_and_truncated_packets() {
+        let mut empty = MessageDecoder::new();
+        empty.feed(&0u32.to_be_bytes());
+        assert!(matches!(
+            empty.next_packet(),
+            Err(ProtocolError::PacketTooLarge(0))
+        ));
+
+        assert_eq!(
+            decode_packet(&[PACKET_CONFIG, 0, 1]),
+            Err(ProtocolError::Truncated)
+        );
+        assert_eq!(
+            decode_packet(&[PACKET_KEY_FRAME, 0, 0, 0]),
+            Err(ProtocolError::Truncated)
+        );
+        assert_eq!(
+            decode_packet(&[PACKET_SET_BITRATE, 0]),
+            Err(ProtocolError::Truncated)
+        );
     }
 }

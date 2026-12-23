@@ -7,115 +7,96 @@
 **Plug the phone in. See its camera on your computer.**
 
 Camera Link is the desktop companion for the [Camera](https://github.com/frafol/camera)
-Android app. Connect the phone with a USB cable and watch its live view in the
-app or in OBS — **no USB debugging, no tethering, no network, no cloud**.
+Android app. Connect the phone with a USB data cable and watch its live view
+in the desktop preview or OBS — no USB debugging, tethering, Wi-Fi, or cloud
+required when using the native AOA transport.
 
-![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-blue)
-![Rust](https://img.shields.io/badge/built%20with-Rust-orange)
+## Quick start
 
-## Why
+1. Install Camera Link for Windows, macOS, or Linux from the
+   [latest release](https://github.com/frafol/camera-link/releases/latest).
+2. On Android, open **Camera → LIVE → USB (Camera Link)**.
+3. Connect the phone with a USB data cable, unlock it, and press **Scan for phone**.
+4. Choose the detected phone and approve the Android accessory prompt.
+5. Press **Start transmission** on the phone. The desktop preview opens
+   automatically; for OBS, install the plugin from the **OBS** tab and add
+   **Sources → + → Camera Link**.
 
-Streaming a phone camera over USB usually means one of three bad options:
+Keep the desktop app running while OBS uses the Camera Link source.
 
-| Approach | Problem |
-| --- | --- |
-| USB tethering | Can steal the computer's internet connection and default route |
-| ADB (`adb reverse`) | Needs developer options and USB debugging — not plug and play |
-| Wi-Fi / WebRTC | Great, until the network is crowded, captive, or absent |
+## Transports
 
-Camera Link uses **Android Open Accessory (AOA)** instead — the protocol
-Android Auto uses. The computer asks the phone to re-enumerate as a USB
-accessory, Android hands the Camera app a dedicated bulk channel, and the
-H.264 stream travels over the cable. Your computer's network is untouched and
-USB debugging stays off. If AOA cannot be claimed on some device/driver
-combination, Camera Link falls back to ADB automatically.
+- **USB / Android Open Accessory (recommended):** plug-and-play USB streaming.
+  USB debugging stays off and the computer's network connection is untouched.
+- **USB / ADB fallback:** only use this when AOA cannot be claimed. It requires
+  Android USB debugging and an accepted debugging prompt. Camera Link can
+  download Google's Android platform-tools when ADB is not installed.
 
-## Install
+The app presents USB scan and connection operations asynchronously so slow USB
+enumeration or driver prompts do not freeze the window.
 
-Download the installer for your platform from the
-[latest release](https://github.com/frafol/camera-link/releases/latest):
+## Troubleshooting
 
-| Platform | Asset | Notes |
-| --- | --- | --- |
-| Windows 10/11 x64 | `camera-link-windows-x64-setup.exe` | First AOA connection may ask for administrator approval once, to bind the accessory interface to Microsoft's WinUSB driver. After that: plug and play. |
-| macOS (Apple silicon) | `camera-link-macos-arm64.dmg` | No driver needed. |
-| Linux x64 | `camera-link-linux-x64.AppImage` or `camera-link-linux-x64.deb` | The deb ships a udev rule so the accessory interface is claimable without root. |
+- **No phone found:** unlock Android, confirm the cable supports data, try a
+  different USB port, then scan again.
+- **Windows lists the phone but cannot start AOA:** install the WinUSB driver
+  once from the device card, reconnect, and scan again. The ADB fallback is
+  available when driver setup is not possible.
+- **Android does not show the accessory prompt:** open Camera → LIVE → USB
+  (Camera Link) on the phone and reconnect the cable.
+- **Connected, but the preview is black:** confirm that transmission was
+  started on the phone. The desktop requests a keyframe after connection.
+- **OBS cannot see the source:** install the matching plugin from the OBS tab,
+  close and restart OBS, then add the source again. Keep Camera Link connected.
 
-Every release also publishes **`SHA256SUMS.txt`**. Verify a manual download
-with `sha256sum -c SHA256SUMS.txt` (Linux), `shasum -a 256 -c SHA256SUMS.txt`
-(macOS), or `Get-FileHash` (Windows). The in-app updater does this for you:
-it downloads the installer for your platform and refuses to open it unless
-its SHA-256 matches the published sums.
+## OBS
 
-## Use
+Camera Link owns the USB device and republishes the same packet stream to
+`127.0.0.1:8766`. The OBS plugin is a lightweight receiver/decoder and does not
+try to claim USB, avoiding conflicts between the desktop app and OBS.
 
-1. On the phone, open **Camera → LIVE → USB (Camera Link)** and follow the
-   short tutorial.
-2. Connect the phone to the computer with a data cable.
-3. Open Camera Link, press **Scan for phone**, then **Connect**. Allow the
-   USB accessory when Android asks.
-4. Press **Start transmission** on the phone. Watch the preview in Camera
-   Link, or add the **Camera Link** source in OBS.
+The plugin is installed from a GitHub Release only after its SHA-256 checksum
+matches the release's `SHA256SUMS.txt`.
 
-Video only for now, like the existing USB mode; microphone audio stays on
-the Wi-Fi/WebRTC transport. Start with the phone already in the orientation
-you want to stream.
+## Updates and security
 
-## How it works
-
-```
-Camera app (Android)                Camera Link (desktop)              OBS
-┌───────────────────┐  AOA bulk    ┌──────────────────────┐  local   ┌────────────┐
-│ GL pipeline →     │ ───────────► │ decode → preview     │  socket  │ Camera     │
-│ MediaCodec H.264  │  packets     │ republish packets ───┼─────────►│ Link source│
-└───────────────────┘              └──────────────────────┘          └────────────┘
-        ▲ ADB fallback: adb reverse → loopback WebSocket /companion
-```
-
-- The desktop app owns the USB connection, so the app and OBS never fight
-  over the accessory interface; the OBS plugin is a thin receiver/decoder.
-- Packets are the phone's existing USB payloads (config / key / delta,
-  Annex B H.264), length-prefixed on the bulk stream, plus small control
-  packets back to the phone (request keyframe, set bitrate).
-- The interface is Material You styled: tonal surfaces, large radii,
-  animated connection states.
-
-Design details and phases: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-
-## Updates
-
-Camera Link checks GitHub Releases at startup. When a newer stable release
-exists it offers **Download & verify SHA-256**: the installer for your
-platform is downloaded, its digest is checked against the release's
-`SHA256SUMS.txt`, and only a verified file can be opened from the app. A
-mismatch discards the download and says so.
-
-## Repository layout
-
-| Path | What |
-| --- | --- |
-| `crates/link-protocol` | Wire protocol shared with the phone |
-| `crates/link-core` | AOA host, ADB fallback, update check + verified download |
-| `crates/camera-link-app` | Material You desktop app (egui): scan, connect, preview, stats, updater |
-| `crates/obs-plugin` | OBS source plugin (receiver/decoder core; libobs registration built in CI) |
-| `packaging/` | udev rule and installer metadata |
-| `.github/workflows/` | CI on every push; installers + `SHA256SUMS.txt` on every `v*` tag |
+The desktop app checks stable GitHub Releases in the background. The in-app
+updater verifies installer SHA-256 against the published `SHA256SUMS.txt`
+before making the file available to open. This detects download corruption or
+asset substitution relative to the published checksum file; the checksum and
+asset are served by the same GitHub release channel.
 
 ## Build from source
 
+Linux also needs `libusb-1.0-0-dev`, `libxkbcommon-dev`, `libwayland-dev`,
+and `libgl1-mesa-dev`.
+
 ```bash
-# Linux also needs: libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+cargo fmt --all --check
 cargo test -p link-protocol -p link-core
+cargo check -p camera-link-app
+cargo check --manifest-path crates/obs-plugin/Cargo.toml
 cargo run -p camera-link-app
 ```
 
-## Status
+## Project layout
 
-Phase 1 (protocol, transports, desktop preview, updater, installers) is in
-place and CI-verified. Still ahead: OBS libobs registration in CI, the
-Windows WinUSB helper in the installer, and a hardware matrix (Pixel,
-Samsung, Motorola) across Windows/macOS/Linux. Known limits are tracked in
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+| Path | Purpose |
+| --- | --- |
+| `crates/link-protocol` | USB packet protocol shared with the Android app |
+| `crates/link-core` | AOA transport, ADB fallback, update checks and verified downloads |
+| `crates/camera-link-app` | Desktop UI, camera preview, settings and updater |
+| `crates/obs-plugin` | OBS source receiver and H.264 decoder |
+| `packaging/` | Linux udev rule and installer metadata |
+| `.github/workflows/` | CI and release packaging |
+
+## Known limitations
+
+- USB mode currently carries video only; microphone audio remains part of the
+  Wi-Fi/WebRTC transport.
+- The OBS plugin must match the installed OBS/libobs ABI.
+- Hardware testing is still required across Android device vendors, USB
+  controllers, Windows driver bindings, macOS, and Linux distributions.
 
 ## License
 

@@ -127,7 +127,7 @@ fn send_string<T: UsbContext>(
         )
         .map_err(|e| {
             format!(
-                "Windows is blocking the accessory handshake ({e}). The phone is bound to                  the MTP driver instead of WinUSB: run the one-time driver setup, then                  reconnect the cable. (AOA SEND_STRING {index})"
+                "USB accessory handshake failed ({e}) at AOA SEND_STRING {index}. On Windows, install the WinUSB driver once and reconnect the cable."
             )
         })?;
     Ok(())
@@ -256,28 +256,34 @@ fn run(
         kind: TransportKind::Aoa,
         device_name: candidate.name.clone(),
     });
-    let _ = handle.write_bulk(
-        endpoints.write,
-        &encode_message(&Packet::Hello(
-            "{\"app\":\"camera-link\",\"version\":\"0.1.0\"}".into(),
-        )),
-        Duration::from_secs(2),
-    );
+    let hello = encode_message(&Packet::Hello(format!(
+        "{{\"app\":\"camera-link\",\"version\":\"{}\"}}",
+        env!("CARGO_PKG_VERSION")
+    )));
+    handle
+        .write_bulk(endpoints.write, &hello, Duration::from_secs(2))
+        .map_err(|error| format!("could not initialize USB accessory: {error}"))?;
 
     let mut decoder = MessageDecoder::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
-        while let Ok(packet) = control.try_recv() {
-            if handle
-                .write_bulk(
-                    endpoints.write,
-                    &encode_message(&packet),
-                    Duration::from_secs(2),
-                )
-                .is_err()
-            {
-                let _ = events.send(LinkEvent::Disconnected("USB write failed".into()));
-                return Ok(());
+        loop {
+            match control.try_recv() {
+                Ok(packet) => {
+                    if handle
+                        .write_bulk(
+                            endpoints.write,
+                            &encode_message(&packet),
+                            Duration::from_secs(2),
+                        )
+                        .is_err()
+                    {
+                        let _ = events.send(LinkEvent::Disconnected("USB write failed".into()));
+                        return Ok(());
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         match handle.read_bulk(endpoints.read, &mut buffer, Duration::from_millis(250)) {
