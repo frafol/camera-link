@@ -1,0 +1,24 @@
+[package]
+name = "camera-link-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Camera Link desktop app: plug-and-play USB live view for the Camera app"
+
+[[bin]]
+name = "camera-link"
+path = "src/main.rs"
+
+[dependencies]
+link-protocol = { path = "../link-protocol" }
+link-core = { path = "../link-core" }
+eframe = "0.32"
+egui = "0.32"
+openh264 = "0.6"
+
+[package.metadata.packager]
+product-name = "Camera Link"
+identifier = "it.frafol.camera-link"
+category = "Photography"
+short-description = "Plug-and-play USB live view for the Camera app"
+long-description = "Connect your phone with a USB cable and see its camera on this computer, in the app or in OBS. No USB debugging and no tethering: Android Open Accessory transport with an ADB fallback."

@@ -1,0 +1,6 @@
+[package]
+name = "link-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire protocol between the Camera app and Camera Link desktop"

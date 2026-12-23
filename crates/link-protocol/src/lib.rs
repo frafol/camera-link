@@ -1,0 +1,252 @@
+//! Wire protocol shared by the Camera Android app and Camera Link desktop.
+//!
+//! Every message on the USB bulk stream (AOA) is length-prefixed:
+//! `[len u32 BE][packet]`. Packet payloads are identical to the ones the phone
+//! already sends over the USB WebSocket transport, so the encoder side is shared:
+//!  - config: `[1][width u16 BE][height u16 BE][fps u8][SPS/PPS Annex B]`
+//!  - frame:  `[2 = key / 3 = delta][presentation time us i64 BE][Annex B access unit]`
+//!
+//! Desktop-to-phone control packets use types >= 16:
+//!  - hello:          `[16][utf8 json]`
+//!  - request keyframe: `[17]`
+//!  - set bitrate:    `[18][bitrate bps u32 BE]`
+
+pub const PACKET_CONFIG: u8 = 1;
+pub const PACKET_KEY_FRAME: u8 = 2;
+pub const PACKET_DELTA_FRAME: u8 = 3;
+pub const PACKET_HELLO: u8 = 16;
+pub const PACKET_REQUEST_KEYFRAME: u8 = 17;
+pub const PACKET_SET_BITRATE: u8 = 18;
+
+/// Largest accepted packet. A 4K60 keyframe at 50 Mbps is well under this.
+pub const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Packet {
+    Config {
+        width: u16,
+        height: u16,
+        fps: u8,
+        sps_pps: Vec<u8>,
+    },
+    Frame {
+        key: bool,
+        pts_us: i64,
+        data: Vec<u8>,
+    },
+    Hello(String),
+    RequestKeyframe,
+    SetBitrate(u32),
+    Unknown(u8, Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    PacketTooLarge(usize),
+    Truncated,
+    InvalidUtf8,
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PacketTooLarge(n) => write!(f, "packet too large: {n} bytes"),
+            Self::Truncated => write!(f, "truncated packet"),
+            Self::InvalidUtf8 => write!(f, "invalid utf-8 in hello packet"),
+        }
+    }
+}
+impl std::error::Error for ProtocolError {}
+
+/// Encode one packet payload (without the length prefix).
+pub fn encode_packet(packet: &Packet) -> Vec<u8> {
+    match packet {
+        Packet::Config {
+            width,
+            height,
+            fps,
+            sps_pps,
+        } => {
+            let mut out = Vec::with_capacity(6 + sps_pps.len());
+            out.push(PACKET_CONFIG);
+            out.extend_from_slice(&width.to_be_bytes());
+            out.extend_from_slice(&height.to_be_bytes());
+            out.push(*fps);
+            out.extend_from_slice(sps_pps);
+            out
+        }
+        Packet::Frame { key, pts_us, data } => {
+            let mut out = Vec::with_capacity(9 + data.len());
+            out.push(if *key {
+                PACKET_KEY_FRAME
+            } else {
+                PACKET_DELTA_FRAME
+            });
+            out.extend_from_slice(&pts_us.to_be_bytes());
+            out.extend_from_slice(data);
+            out
+        }
+        Packet::Hello(json) => {
+            let mut out = Vec::with_capacity(1 + json.len());
+            out.push(PACKET_HELLO);
+            out.extend_from_slice(json.as_bytes());
+            out
+        }
+        Packet::RequestKeyframe => vec![PACKET_REQUEST_KEYFRAME],
+        Packet::SetBitrate(bps) => {
+            let mut out = Vec::with_capacity(5);
+            out.push(PACKET_SET_BITRATE);
+            out.extend_from_slice(&bps.to_be_bytes());
+            out
+        }
+        Packet::Unknown(kind, data) => {
+            let mut out = Vec::with_capacity(1 + data.len());
+            out.push(*kind);
+            out.extend_from_slice(data);
+            out
+        }
+    }
+}
+
+/// Encode one length-prefixed message for the bulk stream.
+pub fn encode_message(packet: &Packet) -> Vec<u8> {
+    let payload = encode_packet(packet);
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+pub fn decode_packet(payload: &[u8]) -> Result<Packet, ProtocolError> {
+    let (&kind, rest) = payload.split_first().ok_or(ProtocolError::Truncated)?;
+    Ok(match kind {
+        PACKET_CONFIG => {
+            if rest.len() < 5 {
+                return Err(ProtocolError::Truncated);
+            }
+            Packet::Config {
+                width: u16::from_be_bytes([rest[0], rest[1]]),
+                height: u16::from_be_bytes([rest[2], rest[3]]),
+                fps: rest[4],
+                sps_pps: rest[5..].to_vec(),
+            }
+        }
+        PACKET_KEY_FRAME | PACKET_DELTA_FRAME => {
+            if rest.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            let mut pts = [0u8; 8];
+            pts.copy_from_slice(&rest[..8]);
+            Packet::Frame {
+                key: kind == PACKET_KEY_FRAME,
+                pts_us: i64::from_be_bytes(pts),
+                data: rest[8..].to_vec(),
+            }
+        }
+        PACKET_HELLO => {
+            Packet::Hello(String::from_utf8(rest.to_vec()).map_err(|_| ProtocolError::InvalidUtf8)?)
+        }
+        PACKET_REQUEST_KEYFRAME => Packet::RequestKeyframe,
+        PACKET_SET_BITRATE => {
+            if rest.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Packet::SetBitrate(u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]))
+        }
+        other => Packet::Unknown(other, rest.to_vec()),
+    })
+}
+
+/// Incremental decoder for the length-prefixed bulk stream. USB bulk reads do
+/// not respect message boundaries, so bytes are fed in as they arrive.
+#[derive(Default)]
+pub struct MessageDecoder {
+    buffer: Vec<u8>,
+}
+
+impl MessageDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// Returns the next complete packet, if one is buffered.
+    pub fn next_packet(&mut self) -> Result<Option<Packet>, ProtocolError> {
+        if self.buffer.len() < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes([
+            self.buffer[0],
+            self.buffer[1],
+            self.buffer[2],
+            self.buffer[3],
+        ]) as usize;
+        if len == 0 || len > MAX_PACKET_BYTES {
+            return Err(ProtocolError::PacketTooLarge(len));
+        }
+        if self.buffer.len() < 4 + len {
+            return Ok(None);
+        }
+        let payload: Vec<u8> = self.buffer.drain(..4 + len).skip(4).collect();
+        decode_packet(&payload).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trip() {
+        let packet = Packet::Config {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            sps_pps: vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68],
+        };
+        assert_eq!(decode_packet(&encode_packet(&packet)).unwrap(), packet);
+    }
+
+    #[test]
+    fn frame_round_trip() {
+        let packet = Packet::Frame {
+            key: true,
+            pts_us: 1_234_567,
+            data: vec![9, 8, 7],
+        };
+        assert_eq!(decode_packet(&encode_packet(&packet)).unwrap(), packet);
+    }
+
+    #[test]
+    fn decoder_handles_split_and_batched_messages() {
+        let a = encode_message(&Packet::RequestKeyframe);
+        let b = encode_message(&Packet::SetBitrate(36_000_000));
+        let mut decoder = MessageDecoder::new();
+        decoder.feed(&a[..2]);
+        assert_eq!(decoder.next_packet().unwrap(), None);
+        decoder.feed(&a[2..]);
+        decoder.feed(&b);
+        assert_eq!(
+            decoder.next_packet().unwrap(),
+            Some(Packet::RequestKeyframe)
+        );
+        assert_eq!(
+            decoder.next_packet().unwrap(),
+            Some(Packet::SetBitrate(36_000_000))
+        );
+        assert_eq!(decoder.next_packet().unwrap(), None);
+    }
+
+    #[test]
+    fn decoder_rejects_oversized_length() {
+        let mut decoder = MessageDecoder::new();
+        decoder.feed(&((MAX_PACKET_BYTES as u32 + 1).to_be_bytes()));
+        assert!(matches!(
+            decoder.next_packet(),
+            Err(ProtocolError::PacketTooLarge(_))
+        ));
+    }
+}

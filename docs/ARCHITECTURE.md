@@ -1,0 +1,66 @@
+# Camera Link architecture
+
+## Goal
+
+Plug-and-play USB live view from the Camera Android app to a computer and to
+OBS, without USB debugging (the current ADB transport) and without USB
+tethering (which can steal the computer's internet connection).
+
+## Transport choice
+
+| Option | Verdict |
+| --- | --- |
+| **Android Open Accessory (AOA)** | Chosen. No debugging, no network, dedicated bulk channel. Windows needs a one-time WinUSB binding for the accessory interface (automated by the installer/helper with an admin prompt); macOS/Linux need no driver (Linux: udev rule). |
+| ADB reverse | Fallback only. Reliable, but requires developer options + USB debugging. |
+| USB tethering + WebRTC | Rejected: changes the computer's routing. |
+| Native UVC webcam mode | Not available to third-party apps; OEM/system only. |
+| WebUSB | Same Windows driver problem as AOA, plus a browser in the loop. |
+
+## Data flow
+
+```
+Camera app (Android)                Camera Link (desktop)              OBS
+┌───────────────────┐  AOA bulk    ┌──────────────────────┐  local   ┌────────────┐
+│ GL pipeline →     │ ───────────► │ decode → preview     │  socket  │ Camera     │
+│ MediaCodec H.264  │  packets     │ republish packets ───┼─────────►│ Link source│
+└───────────────────┘              └──────────────────────┘          └────────────┘
+        ▲ ADB fallback: adb reverse → loopback WebSocket /companion
+```
+
+Packets are identical to the phone's existing USB WebSocket payloads
+(config / key / delta, Annex B), length-prefixed on the bulk stream, plus
+desktop→phone control packets (hello, request keyframe, set bitrate).
+See `crates/link-protocol`.
+
+The desktop app owns USB so the app and OBS never contend for the accessory
+interface; the OBS plugin is a thin receiver/decoder.
+
+## Phone side (Camera repo)
+
+- `LiveConnectionMode.USB_AOA` next to Wi-Fi and USB (ADB).
+- Accessory filter (`res/xml/accessory_filter.xml`) matching manufacturer
+  `frafol` / model `Camera Link`, so Android offers to open Camera when the
+  desktop switches the phone into accessory mode.
+- Same MediaCodec encoder; packets written to the accessory stream instead
+  of the WebSocket.
+- Animated tutorial when USB is selected: install Camera Link → connect
+  cable → allow accessory → watch/OBS.
+
+## Phases
+
+1. **Protocol + transports + desktop preview** (this repo, compiling,
+   unit-tested) and phone AOA transport + tutorial.
+2. **Installers + updates**: cargo-packager (NSIS/MSI, dmg/pkg, AppImage/deb),
+   Windows WinUSB helper, Linux udev rule, GitHub Releases update check,
+   code signing/notarization notes.
+3. **OBS plugin**: libobs registration built in CI per platform, source
+   properties (companion address), frame output in I420.
+4. **Hardware matrix**: Edge 60 Pro + a Pixel + a Samsung on
+   Windows/macOS/Linux; latency and 4K60 throughput measurements.
+
+## Known limits
+
+- Windows first connection needs the one-time WinUSB binding (admin prompt).
+- AOA bulk throughput depends on the phone's USB speed (USB 2.0 phones cap
+  around 30–40 MB/s, enough for the current bitrate ladder).
+- Video only for now, like the existing USB mode; audio stays Wi-Fi/WebRTC.

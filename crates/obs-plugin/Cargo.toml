@@ -1,0 +1,19 @@
+[package]
+name = "camera-link-obs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "OBS Studio source plugin for Camera Link"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+link-protocol = { path = "../link-protocol" }
+openh264 = "0.6"
+
+[features]
+# Building the real OBS module needs libobs headers/libraries for the target
+# OBS version; CI provides them. Without this feature the crate still builds
+# and tests the frame-receiver core.
+obs = []

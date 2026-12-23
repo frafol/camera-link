@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/link-protocol",
+    "crates/link-core",
+    "crates/camera-link-app",
+]
+exclude = ["crates/obs-plugin"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/frafol/camera-link"
+
+[profile.release]
+lto = true
+codegen-units = 1
