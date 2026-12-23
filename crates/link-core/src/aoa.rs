@@ -321,6 +321,23 @@ fn find_existing_accessory(context: &Context) -> Option<Device<Context>> {
     })
 }
 
+/// Guards against sending AOA START (53) repeatedly within a short window,
+/// which causes Android to fire USB_ACCESSORY_ATTACHED and re-open the Camera
+/// app multiple times.
+fn can_send_aoa_start() -> bool {
+    use std::sync::Mutex;
+    static LAST_START: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut guard = LAST_START.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(prev) = *guard {
+        if now.duration_since(prev) < Duration::from_secs(15) {
+            return false;
+        }
+    }
+    *guard = Some(now);
+    true
+}
+
 fn run(
     candidate: UsbCandidate,
     events: &mpsc::Sender<LinkEvent>,
@@ -331,7 +348,7 @@ fn run(
     // re-sending START fires USB_ACCESSORY_ATTACHED again on Android and opens
     // the Camera app repeatedly.
     let mut accessory = find_existing_accessory(&context);
-    if accessory.is_none() && !candidate.already_accessory {
+    if accessory.is_none() && !candidate.already_accessory && can_send_aoa_start() {
         let device = find_device(
             &context,
             candidate.bus,
