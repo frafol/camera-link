@@ -14,7 +14,7 @@ link-protocol = { path = "../link-protocol" }
 link-core = { path = "../link-core" }
 eframe = "0.32"
 egui = "0.32"
-openh264 = "0.6"
+openh264 = "0.8"
 
 [package.metadata.packager]
 product-name = "Camera Link"

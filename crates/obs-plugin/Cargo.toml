@@ -1,6 +1,6 @@
 [package]
 name = "camera-link-obs"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "OBS Studio source plugin for Camera Link"
@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 link-protocol = { path = "../link-protocol" }
-openh264 = "0.6"
+openh264 = "0.8"
 
 [features]
 # Building the real OBS module needs libobs headers/libraries for the target
