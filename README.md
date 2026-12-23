@@ -39,9 +39,15 @@ enumeration or driver prompts do not freeze the window.
 
 - **No phone found:** unlock Android, confirm the cable supports data, try a
   different USB port, then scan again.
-- **Windows lists the phone but cannot start AOA:** install the WinUSB driver
-  once from the device card, reconnect, and scan again. The ADB fallback is
-  available when driver setup is not possible.
+- **Windows lists the phone but cannot start AOA:** use **Install Windows
+  driver** on the device card. Camera Link downloads Zadig from the official
+  libwdi release, verifies its pinned SHA-256, and opens it with an admin
+  prompt; select the phone/accessory, choose WinUSB, install, then reconnect
+  and scan again. Prefer binding only the accessory interface: replacing the
+  whole phone driver can break MTP file transfer (restore in Device Manager
+  by uninstalling the device and deleting its driver). The ADB fallback
+  (`adb forward`, removed when the session ends) is available when driver
+  setup is not possible.
 - **Android does not show the accessory prompt:** open Camera → LIVE → USB
   (Camera Link) on the phone and reconnect the cable.
 - **Connected, but the preview is black:** confirm that transmission was
@@ -56,7 +62,9 @@ Camera Link owns the USB device and republishes the same packet stream to
 try to claim USB, avoiding conflicts between the desktop app and OBS.
 
 The plugin is installed from a GitHub Release only after its SHA-256 checksum
-matches the release's `SHA256SUMS.txt`.
+matches the release's `SHA256SUMS.txt`. On Windows it is placed in
+`%ProgramData%\obs-studio\plugins\camera-link\bin\64bit\camera-link.dll`,
+the folder OBS actually loads third-party plugins from.
 
 ## Updates and security
 

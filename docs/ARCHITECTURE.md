@@ -10,8 +10,8 @@ tethering (which can steal the computer's internet connection).
 
 | Option | Verdict |
 | --- | --- |
-| **Android Open Accessory (AOA)** | Chosen. No debugging, no network, dedicated bulk channel. Windows needs a one-time WinUSB binding for the accessory interface (automated by the installer/helper with an admin prompt); macOS/Linux need no driver (Linux: udev rule). |
-| ADB reverse | Fallback only. Reliable, but requires developer options + USB debugging. |
+| **Android Open Accessory (AOA)** | Chosen. No debugging, no network, dedicated bulk channel. Windows needs a one-time WinUSB binding for the accessory interface. The app's driver button downloads Zadig 2.9 from the official libwdi release, verifies it against a SHA-256 pinned in the source (GitHub publishes no digest for that asset), and opens it elevated; the user selects the phone/accessory and WinUSB in Zadig. This is not yet a fully automated one-click install; macOS/Linux need no driver (Linux: udev rule). |
+| ADB forward | Fallback only. Reliable, but requires developer options + USB debugging. |
 | USB tethering + WebRTC | Rejected: changes the computer's routing. |
 | Native UVC webcam mode | Not available to third-party apps; OEM/system only. |
 | WebUSB | Same Windows driver problem as AOA, plus a browser in the loop. |
@@ -24,7 +24,7 @@ Camera app (Android)                Camera Link (desktop)              OBS
 │ GL pipeline →     │ ───────────► │ decode → preview     │  socket  │ Camera     │
 │ MediaCodec H.264  │  packets     │ republish packets ───┼─────────►│ Link source│
 └───────────────────┘              └──────────────────────┘          └────────────┘
-        ▲ ADB fallback: adb reverse → loopback WebSocket /companion
+        ▲ ADB fallback: adb forward → phone loopback WebSocket /companion (forward removed at session end)
 ```
 
 Packets are identical to the phone's existing USB WebSocket payloads
@@ -60,7 +60,7 @@ interface; the OBS plugin is a thin receiver/decoder.
 
 ## Known limits
 
-- Windows first connection needs the one-time WinUSB binding (admin prompt).
+- Windows first connection needs the one-time WinUSB binding (admin prompt + Zadig step above). Replacing the whole composite phone driver can break MTP file transfer; bind only the accessory interface when possible and restore via Device Manager if needed.
 - AOA bulk throughput depends on the phone's USB speed (USB 2.0 phones cap
   around 30–40 MB/s, enough for the current bitrate ladder).
 - Video only for now, like the existing USB mode; audio stays Wi-Fi/WebRTC.

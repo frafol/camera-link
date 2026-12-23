@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const OBS_SOURCE_VIDEO: u32 = 1 << 0;
 const OBS_SOURCE_ASYNC: u32 = 1 << 2;
-const OBS_SOURCE_DO_NOT_DUPLICATE: u32 = 1 << 6;
+const OBS_SOURCE_DO_NOT_DUPLICATE: u32 = 1 << 7;
 const VIDEO_FORMAT_I420: c_int = 1;
 const VIDEO_CS_709: c_int = 1;
 const VIDEO_RANGE_PARTIAL: c_int = 0;
@@ -73,10 +73,14 @@ struct ObsSourceInfo {
     media_get_time: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
     media_set_time: Option<unsafe extern "C" fn(*mut c_void, i64)>,
     media_get_state: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
-    missing_files: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
-    video_get_color_space: Option<unsafe extern "C" fn(*mut c_void, usize, *const c_int) -> c_int>,
+    // Order verified against libobs obs-source.h (OBS 31.0.0): version and
+    // unversioned_id come before missing_files/video_get_color_space, and
+    // filter_add is the last callback.
     version: u32,
     unversioned_id: *const c_char,
+    missing_files: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    video_get_color_space: Option<unsafe extern "C" fn(*mut c_void, usize, *const c_int) -> c_int>,
+    filter_add: Callback2,
     _reserved: [usize; 32],
 }
 
@@ -104,7 +108,7 @@ struct ObsSourceFrame {
 }
 
 extern "C" {
-    fn obs_register_source_s(info: *mut ObsSourceInfo, size: usize);
+    fn obs_register_source(info: *mut ObsSourceInfo);
     fn obs_source_output_video(source: *mut c_void, frame: *const ObsSourceFrame);
     fn video_format_get_parameters(
         space: c_int,
@@ -160,9 +164,9 @@ unsafe extern "C" fn create(_settings: *mut c_void, source: *mut c_void) -> *mut
                                         std::ptr::null_mut(),
                                     ],
                                     linesize: [
-                                        frame.width,
-                                        frame.width / 2,
-                                        frame.width / 2,
+                                        frame.strides[0],
+                                        frame.strides[1],
+                                        frame.strides[2],
                                         0,
                                         0,
                                         0,
@@ -193,7 +197,9 @@ unsafe extern "C" fn create(_settings: *mut c_void, source: *mut c_void) -> *mut
                                 );
                                 obs_source_output_video(source, &obs_frame);
                             }
-                            Ok(None) | Err(_) => break,
+                            // Read timeout: stream still alive, keep waiting.
+                            Ok(None) => continue,
+                            Err(_) => break,
                         }
                     },
                     Err(_) => std::thread::sleep(Duration::from_millis(500)),
@@ -291,10 +297,12 @@ static mut SOURCE_INFO: ObsSourceInfo = ObsSourceInfo {
     media_get_time: None,
     media_set_time: None,
     media_get_state: None,
+    version: 1,
+    // Set internally by libobs; must not be set manually (obs-source.h).
+    unversioned_id: std::ptr::null(),
     missing_files: None,
     video_get_color_space: None,
-    version: 1,
-    unversioned_id: b"camera_link_source\0".as_ptr().cast(),
+    filter_add: None,
     _reserved: [0; 32],
 };
 
@@ -319,10 +327,7 @@ pub extern "C" fn obs_module_ver() -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn obs_module_load() -> bool {
-    obs_register_source_s(
-        std::ptr::addr_of_mut!(SOURCE_INFO),
-        std::mem::size_of::<ObsSourceInfo>(),
-    );
+    obs_register_source(std::ptr::addr_of_mut!(SOURCE_INFO));
     true
 }
 
@@ -339,4 +344,35 @@ pub extern "C" fn obs_module_description() -> *const c_char {
     b"Phone camera over USB via the Camera Link desktop app\0"
         .as_ptr()
         .cast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+
+    #[test]
+    fn source_info_layout_matches_obs31_header() {
+        let ptr = std::mem::size_of::<usize>();
+        assert_eq!(offset_of!(ObsSourceInfo, id), 0);
+        // version/unversioned_id sit after the media callbacks, before
+        // missing_files (obs-source.h, OBS 31.0.0).
+        assert!(offset_of!(ObsSourceInfo, version) < offset_of!(ObsSourceInfo, unversioned_id));
+        assert!(
+            offset_of!(ObsSourceInfo, unversioned_id) < offset_of!(ObsSourceInfo, missing_files)
+        );
+        assert!(
+            offset_of!(ObsSourceInfo, missing_files)
+                < offset_of!(ObsSourceInfo, video_get_color_space)
+        );
+        assert!(
+            offset_of!(ObsSourceInfo, video_get_color_space)
+                < offset_of!(ObsSourceInfo, filter_add)
+        );
+        assert_eq!(
+            offset_of!(ObsSourceInfo, filter_add) + ptr,
+            offset_of!(ObsSourceInfo, _reserved)
+        );
+        assert_eq!(OBS_SOURCE_DO_NOT_DUPLICATE, 1 << 7);
+    }
 }

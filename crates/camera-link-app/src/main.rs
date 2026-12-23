@@ -82,18 +82,24 @@ struct App {
     update_rx: Option<std::sync::mpsc::Receiver<Result<Option<update::UpdateInfo>, String>>>,
     update_download_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     verified_installer: Option<std::path::PathBuf>,
-    obs_clients: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::SyncSender<Vec<u8>>>>>,
+    obs_republisher: std::sync::Arc<std::sync::Mutex<ObsRepublisher>>,
+    obs_keyframe_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    obs_bind_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    update_error: Option<String>,
     i18n: i18n::I18n,
     obs_status: Option<String>,
     obs_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     adb_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     driver_waiting: bool,
+    driver_waiting_since: Option<Instant>,
+    driver_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     scan_rx: Option<std::sync::mpsc::Receiver<Result<Vec<UsbCandidate>, String>>>,
     connect_rx: Option<std::sync::mpsc::Receiver<Result<LinkSession, String>>>,
 }
 
 impl App {
     fn new() -> Self {
+        let (obs_republisher, obs_keyframe_requested, obs_bind_error) = spawn_obs_republisher();
         Self {
             section: Section::Devices,
             phase: Phase::Idle,
@@ -117,12 +123,17 @@ impl App {
             update_rx: None,
             update_download_rx: None,
             verified_installer: None,
-            obs_clients: spawn_obs_republisher(),
+            obs_republisher,
+            obs_keyframe_requested,
+            obs_bind_error,
+            update_error: None,
             i18n: i18n::I18n::new(),
             obs_status: None,
             obs_rx: None,
             adb_rx: None,
             driver_waiting: false,
+            driver_waiting_since: None,
+            driver_rx: None,
             scan_rx: None,
             connect_rx: None,
         }
@@ -234,6 +245,12 @@ impl App {
     }
 
     fn disconnect(&mut self) {
+        self.reset_session("Disconnected.".into(), None);
+    }
+
+    /// Single teardown path for user disconnect, transport drop, errors and
+    /// closed channels: clears every piece of per-session state.
+    fn reset_session(&mut self, status: String, error: Option<String>) {
         self.session = None;
         self.transport = None;
         self.phase = Phase::Idle;
@@ -242,8 +259,20 @@ impl App {
         self.sps_pps.clear();
         self.frame_size = (0, 0);
         self.stream_fps = 0;
+        self.frames_decoded = 0;
+        self.fps_window_frames = 0;
+        self.fps_window_start = Instant::now();
         self.measured_fps = 0.0;
-        self.status = "Disconnected.".into();
+        self.status = status;
+        if error.is_some() {
+            self.error = error;
+        }
+        if let Ok(mut republisher) = self.obs_republisher.lock() {
+            republisher.last_config = None;
+            for client in &mut republisher.clients {
+                client.awaiting_keyframe = true;
+            }
+        }
     }
 
     fn poll_session(&mut self, ctx: &egui::Context) {
@@ -277,32 +306,30 @@ impl App {
                 }
                 LinkEvent::Packet(packet) => self.on_packet(ctx, packet),
                 LinkEvent::Disconnected(reason) => {
-                    self.status = reason;
-                    self.session = None;
-                    self.transport = None;
-                    self.phase = Phase::Idle;
-                    self.decoder = None;
-                    self.texture = None;
+                    self.reset_session(reason, None);
                     return;
                 }
                 LinkEvent::Error(error) => {
-                    self.error = Some(error);
-                    self.session = None;
-                    self.transport = None;
-                    self.phase = Phase::Idle;
-                    self.decoder = None;
-                    self.texture = None;
+                    self.reset_session(
+                        "Connection failed. Check the phone prompt and USB cable, then retry."
+                            .into(),
+                        Some(error),
+                    );
                     return;
                 }
             }
         }
-        if channel_closed {
-            self.session = None;
-            self.transport = None;
-            self.phase = Phase::Idle;
-            self.decoder = None;
-            self.texture = None;
-            self.status = "Connection closed.".into();
+        if channel_closed && self.session.is_some() {
+            self.reset_session("Connection closed.".into(), None);
+        }
+        // A late OBS client asked for a fresh keyframe.
+        if self
+            .obs_keyframe_requested
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(session) = &self.session {
+                let _ = session.control.send(Packet::RequestKeyframe);
+            }
         }
     }
 
@@ -310,11 +337,14 @@ impl App {
         // Republish for the OBS plugin before decoding for the preview.
         if matches!(packet, Packet::Config { .. } | Packet::Frame { .. }) {
             let message = encode_message(&packet);
-            if let Ok(mut clients) = self.obs_clients.lock() {
-                // Never let a slow OBS pipe stall USB decoding or the UI.
-                // Each receiver gets a short bounded queue; lagging clients
-                // are disconnected rather than accumulating seconds of delay.
-                clients.retain(|client| client.try_send(message.clone()).is_ok());
+            let is_config = matches!(packet, Packet::Config { .. });
+            let is_key = matches!(packet, Packet::Frame { key: true, .. });
+            if let Ok(mut republisher) = self.obs_republisher.lock() {
+                if is_config {
+                    // Cached so an OBS source added mid-stream can start.
+                    republisher.last_config = Some(message.clone());
+                }
+                republisher.publish(&message, is_config, is_key);
             }
         }
         match packet {
@@ -388,14 +418,14 @@ impl App {
                     self.update_rx = None;
                 }
                 Ok(Err(error)) => {
-                    // Update checks are best effort; surface a quiet status so
-                    // the user can distinguish "no update" from network failure.
-                    self.status = format!("Could not check for updates: {error}");
+                    // Separate field: an update failure must not overwrite
+                    // the main USB status/error.
+                    self.update_error = Some(format!("Could not check for updates: {error}"));
                     self.update_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.update_rx = None;
-                    self.status = "Update check stopped unexpectedly.".into();
+                    self.update_error = Some("Update check stopped unexpectedly.".into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -409,10 +439,14 @@ impl App {
                     self.update_download_rx = None;
                 }
                 Ok(Err(error)) => {
-                    self.error = Some(error);
+                    self.update_error = Some(error);
                     self.update_download_rx = None;
                 }
-                Err(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_download_rx = None;
+                    self.update_error = Some("Update download stopped unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -456,14 +490,14 @@ impl eframe::App for App {
             // Centered content column, like a Material You settings surface.
             let content_width = ui.available_width().min(880.0);
             let side = ((ui.available_width() - content_width) / 2.0).max(0.0);
-            ui.horizontal(|ui| {
-                ui.add_space(side);
-                ui.vertical(|ui| {
-                    ui.set_width(content_width);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.content(ctx, ui));
-                });
+            let mut rect = ui.available_rect_before_wrap();
+            rect.min.x += side;
+            rect.max.x = rect.min.x + content_width;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.set_max_width(content_width);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.content(ctx, ui));
             });
         });
     }
@@ -561,7 +595,16 @@ impl App {
                     }
                     if let Some(status) = &self.obs_status {
                         ui.add_space(6.0);
-                        ui.label(status);
+                        ui.label(egui::RichText::new(status).size(15.0));
+                    }
+                    if let Ok(bind_error) = self.obs_bind_error.lock() {
+                        if let Some(error) = &*bind_error {
+                            ui.add_space(6.0);
+                            ui.colored_label(
+                                theme::ERROR,
+                                format!("OBS socket 127.0.0.1:8766 unavailable (another Camera Link instance?): {error}"),
+                            );
+                        }
                     }
                 });
                 return;
@@ -601,7 +644,13 @@ impl App {
                                         ui.label("Downloading and verifying…");
                                     });
                                 } else if let Some(path) = &self.verified_installer {
-                                    ui.label(format!("Verified installer: {}", path.display()));
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Verified installer: {}",
+                                            path.display()
+                                        ))
+                                        .size(15.0),
+                                    );
                                     if theme::filled_button(ui, "Open verified installer").clicked()
                                     {
                                         if let Err(error) = open_url(&path.to_string_lossy()) {
@@ -628,9 +677,7 @@ impl App {
                             });
                         }
                         None => {
-                            if self.status.starts_with("Could not check for updates:") {
-                                ui.colored_label(theme::ERROR, &self.status);
-                            } else {
+                            if self.update_error.is_none() {
                                 ui.label("No update available right now.");
                             }
                             if ui.button("Open latest release").clicked() {
@@ -640,7 +687,7 @@ impl App {
                             }
                         }
                     }
-                    if let Some(error) = &self.error {
+                    if let Some(error) = &self.update_error {
                         ui.colored_label(theme::ERROR, error);
                     }
                 });
@@ -744,23 +791,28 @@ impl App {
         }
         painter.circle_filled(center, 13.0, theme::PRIMARY);
         painter.circle_filled(center, 6.0, theme::ON_PRIMARY);
+        let narrow = hero.width() < 640.0;
         painter.text(
             egui::pos2(hero.left() + 150.0, hero.center().y - 22.0),
             egui::Align2::LEFT_CENTER,
             "Camera Link",
-            egui::FontId::proportional(36.0),
+            egui::FontId::proportional(if narrow { 30.0 } else { 36.0 }),
             theme::ON_SURFACE,
         );
         painter.text(
             egui::pos2(hero.left() + 151.0, hero.center().y + 20.0),
             egui::Align2::LEFT_CENTER,
-            "USB live view · no debugging · no tethering",
+            if narrow {
+                "USB live view"
+            } else {
+                "USB live view · no debugging · no tethering"
+            },
             egui::FontId::proportional(16.5),
             theme::ON_SURFACE_VARIANT,
         );
         ui.add_space(14.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let streaming = self.phase == Phase::Streaming;
             // Animated status dot: pulses while connecting/streaming.
             let pulse = ctx.animate_value_with_time(
@@ -786,7 +838,7 @@ impl App {
                 .corner_radius(egui::CornerRadius::same(14))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("!")
                                 .color(theme::ERROR)
@@ -819,7 +871,7 @@ impl App {
                     ui.label("Connected — waiting for the first frame. On the phone, open LIVE and start USB transmission.");
                 });
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
                     "{} · {} · {}×{} · target {} FPS · decoded {:.0} FPS · {} frames",
                     self.device_name,
@@ -838,7 +890,7 @@ impl App {
         }
         if self.phase == Phase::Streaming {
             theme::card(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new("●")
                             .color(egui::Color32::from_rgb(0x80, 0xE6, 0xA2))
@@ -936,7 +988,7 @@ impl App {
         }
         ui.add_space(10.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let scan_label = if self.phase == Phase::Scanning {
                 "Scanning…"
             } else {
@@ -999,7 +1051,7 @@ impl App {
         let candidates = self.candidates.clone();
         for candidate in candidates {
             theme::card(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(&candidate.name).strong());
                         ui.label(
@@ -1036,7 +1088,13 @@ impl App {
                             self.connect_aoa(candidate.clone());
                         }
                         if candidate.needs_driver_setup
-                            && ui.button(self.i18n.t("Install Windows driver")).clicked()
+                            && cfg!(target_os = "windows")
+                            && ui
+                                .add_enabled(
+                                    !self.driver_waiting,
+                                    egui::Button::new(self.i18n.t("Install Windows driver")),
+                                )
+                                .clicked()
                         {
                             self.install_windows_driver(candidate.vid, candidate.pid);
                         }
@@ -1060,8 +1118,10 @@ impl App {
 fn open_url(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     let mut command = {
+        use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd");
         c.args(["/C", "start", "", url]);
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     };
     #[cfg(target_os = "macos")]
@@ -1079,26 +1139,84 @@ fn open_url(url: &str) -> std::io::Result<()> {
     command.spawn().map(|_| ())
 }
 
+/// One OBS plugin client with its own bounded queue.
+struct ObsClient {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    /// True after a queue overflow: drop deltas until the next keyframe
+    /// instead of expelling the client for a momentary stall.
+    awaiting_keyframe: bool,
+}
+
+/// Shared OBS republisher state: clients plus the last Config, so a source
+/// added mid-stream can start decoding immediately.
+#[derive(Default)]
+struct ObsRepublisher {
+    clients: Vec<ObsClient>,
+    last_config: Option<Vec<u8>>,
+}
+
+impl ObsRepublisher {
+    fn publish(&mut self, message: &[u8], is_config: bool, is_key: bool) {
+        self.clients.retain_mut(|client| {
+            if client.awaiting_keyframe && !is_config && !is_key {
+                return true; // drop delta, keep client
+            }
+            match client.tx.try_send(message.to_vec()) {
+                Ok(()) => {
+                    if is_key || is_config {
+                        client.awaiting_keyframe = false;
+                    }
+                    true
+                }
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    client.awaiting_keyframe = true;
+                    true
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            }
+        });
+    }
+}
+
 /// Local socket the OBS plugin connects to (127.0.0.1:8766). The desktop app
-/// owns USB; OBS only receives the republished packet stream.
-fn spawn_obs_republisher(
-) -> std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::SyncSender<Vec<u8>>>>> {
-    let clients = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let shared = clients.clone();
+/// owns USB; OBS only receives the republished packet stream. New clients
+/// immediately get the cached Config and trigger a keyframe request.
+type ObsRepublisherHandles = (
+    std::sync::Arc<std::sync::Mutex<ObsRepublisher>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::Mutex<Option<String>>>,
+);
+
+fn spawn_obs_republisher() -> ObsRepublisherHandles {
+    let republisher = std::sync::Arc::new(std::sync::Mutex::new(ObsRepublisher::default()));
+    let keyframe_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bind_error = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let shared = republisher.clone();
+    let flag = keyframe_requested.clone();
+    let error_slot = bind_error.clone();
     std::thread::spawn(move || {
         let listener = match std::net::TcpListener::bind(("127.0.0.1", 8766)) {
             Ok(listener) => listener,
             Err(error) => {
-                eprintln!("Camera Link OBS socket unavailable: {error}");
+                if let Ok(mut slot) = error_slot.lock() {
+                    *slot = Some(error.to_string());
+                }
                 return;
             }
         };
         for stream in listener.incoming().flatten() {
             let _ = stream.set_nodelay(true);
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
-            if let Ok(mut list) = shared.lock() {
-                list.push(tx);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+            if let Ok(mut state) = shared.lock() {
+                if let Some(config) = &state.last_config {
+                    let _ = tx.try_send(config.clone());
+                }
+                state.clients.push(ObsClient {
+                    tx,
+                    awaiting_keyframe: true,
+                });
             }
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
             std::thread::spawn(move || {
                 use std::io::Write;
                 let mut stream = stream;
@@ -1110,45 +1228,35 @@ fn spawn_obs_republisher(
             });
         }
     });
-    clients
+    (republisher, keyframe_requested, bind_error)
+}
+
+/// Zadig 2.9 from the official pbatard/libwdi v1.5.1 release. GitHub does
+/// not publish a digest for this asset (the API field is null), so the
+/// SHA-256 is pinned here: computed from the official asset on 2026-12-23
+/// (5,334,088 bytes). The file is verified against this pin before every
+/// elevated launch, cached or freshly downloaded alike.
+const ZADIG_URL: &str = "https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe";
+const ZADIG_SHA256: &str = "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b";
+
+fn zadig_verified(bytes: &[u8]) -> bool {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes)) == ZADIG_SHA256
 }
 
 fn install_driver(vid_hex: &str, pid_hex: &str) -> i32 {
-    // This helper runs elevated. Never execute a cached or freshly downloaded
-    // installer unless its checksum is published by the upstream GitHub API.
+    // This helper runs elevated. It only ever launches Zadig bytes whose
+    // SHA-256 matches the pinned digest above.
     let _ = (vid_hex, pid_hex);
-    let installer_name = "zadig-2.9.exe";
+    let path = std::env::temp_dir().join("zadig-2.9.exe");
     let result = (|| -> Result<std::path::PathBuf, String> {
-        let release: serde_json::Value =
-            ureq::get("https://api.github.com/repos/pbatard/libwdi/releases/tags/v1.5.1")
-                .set("Accept", "application/vnd.github+json")
-                .set("User-Agent", "Camera-Link-DriverSetup")
-                .timeout(Duration::from_secs(20))
-                .call()
-                .map_err(|error| format!("could not verify the Zadig release: {error}"))?
-                .into_json()
-                .map_err(|error| format!("invalid Zadig release metadata: {error}"))?;
-        let asset = release["assets"]
-            .as_array()
-            .and_then(|assets| {
-                assets
-                    .iter()
-                    .find(|asset| asset["name"].as_str() == Some(installer_name))
-            })
-            .ok_or("the verified Zadig installer is not listed in the upstream release")?;
-        let url = asset["browser_download_url"]
-            .as_str()
-            .ok_or("the Zadig download URL is missing")?;
-        let digest = asset["digest"]
-            .as_str()
-            .and_then(|value| value.strip_prefix("sha256:"))
-            .ok_or(
-                "GitHub does not publish a SHA-256 digest for this Zadig asset; refusing to run it",
-            )?
-            .to_ascii_lowercase();
-
+        if let Ok(cached) = std::fs::read(&path) {
+            if zadig_verified(&cached) {
+                return Ok(path.clone());
+            }
+        }
         let mut bytes = Vec::new();
-        ureq::get(url)
+        ureq::get(ZADIG_URL)
             .set("User-Agent", "Camera-Link-DriverSetup")
             .timeout(Duration::from_secs(60))
             .call()
@@ -1160,24 +1268,37 @@ fn install_driver(vid_hex: &str, pid_hex: &str) -> i32 {
         if bytes.is_empty() || bytes.len() > 128 * 1024 * 1024 {
             return Err("Zadig installer size is invalid".into());
         }
-        use sha2::Digest;
-        let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
-        if actual != digest {
-            return Err("Zadig SHA-256 mismatch; the installer was discarded".into());
+        if !zadig_verified(&bytes) {
+            return Err("Zadig SHA-256 mismatch against the pinned digest; discarded".into());
         }
-        let path = std::env::temp_dir().join(installer_name);
-        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
-        Ok(path)
+        let temporary = path.with_extension("exe.download");
+        std::fs::write(&temporary, &bytes).map_err(|error| error.to_string())?;
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
+        Ok(path.clone())
     })();
 
     let (ok, report) = match result {
-        Ok(zadig) => match std::process::Command::new(&zadig).spawn() {
-            Ok(_) => (
-                true,
-                "Zadig opened after SHA-256 verification. Select the phone/accessory, choose WinUSB, click Replace/Install Driver, then reconnect the cable.".to_string(),
-            ),
-            Err(error) => (false, format!("could not launch verified Zadig: {error}")),
-        },
+        Ok(zadig) => {
+            // Re-verify the exact file about to run elevated.
+            let verified = std::fs::read(&zadig)
+                .map(|b| zadig_verified(&b))
+                .unwrap_or(false);
+            if !verified {
+                (
+                    false,
+                    "Zadig cache failed SHA-256 verification; refusing to run it".to_string(),
+                )
+            } else {
+                match std::process::Command::new(&zadig).spawn() {
+                    Ok(_) => (
+                        true,
+                        "Zadig opened after SHA-256 verification. Select the phone/accessory, choose WinUSB, click Replace/Install Driver, then reconnect the cable.".to_string(),
+                    ),
+                    Err(error) => (false, format!("could not launch verified Zadig: {error}")),
+                }
+            }
+        }
         Err(error) => (false, error),
     };
     let _ = std::fs::write(
@@ -1197,26 +1318,39 @@ impl App {
         {
             match std::env::current_exe() {
                 Ok(exe) => {
+                    // Escape single quotes for the PowerShell string literal.
+                    let exe_escaped = exe.display().to_string().replace('\'', "''");
                     let script = format!(
-                        "Start-Process -FilePath '{}' -ArgumentList '--install-driver {:04x} {:04x}' -Verb RunAs -Wait",
-                        exe.display(),
-                        vid,
-                        pid
+                        "Start-Process -FilePath '{exe_escaped}' -ArgumentList '--install-driver {vid:04x} {pid:04x}' -Verb RunAs -Wait"
                     );
                     let _ = std::fs::remove_file(driver_result_path());
                     self.driver_waiting = true;
-                    match std::process::Command::new("powershell")
-                        .args(["-NoProfile", "-Command", &script])
-                        .spawn()
-                    {
-                        Ok(_) => {
-                            self.status = "Approve the Windows administrator prompt to install \
-                                           the WinUSB driver, then reconnect the cable and scan again."
-                                .into();
-                            self.error = None;
-                        }
-                        Err(e) => self.error = Some(format!("Could not start driver setup: {e}")),
-                    }
+                    self.driver_waiting_since = Some(Instant::now());
+                    self.error = None;
+                    self.status = "Approve the Windows administrator prompt to install \
+                                   the WinUSB driver, then reconnect the cable and scan again."
+                        .into();
+                    // Wait on a thread so a cancelled UAC prompt (non-zero
+                    // PowerShell exit, no result file) is reported instead
+                    // of leaving driver_waiting set forever.
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.driver_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        use std::os::windows::process::CommandExt;
+                        let result = std::process::Command::new("powershell")
+                            .args(["-NoProfile", "-Command", &script])
+                            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                            .output()
+                            .map_err(|e| format!("Could not start driver setup: {e}"))
+                            .and_then(|output| {
+                                if output.status.success() {
+                                    Ok(())
+                                } else {
+                                    Err("Administrator prompt was cancelled or driver setup failed. Click Install Windows driver to retry.".to_string())
+                                }
+                            });
+                        let _ = tx.send(result);
+                    });
                 }
                 Err(e) => self.error = Some(format!("Could not locate Camera Link: {e}")),
             }
@@ -1239,12 +1373,19 @@ impl App {
 
     fn poll_obs_plugin(&mut self) {
         if let Some(rx) = &self.obs_rx {
-            if let Ok(result) = rx.try_recv() {
-                self.obs_rx = None;
-                self.obs_status = Some(match result {
-                    Ok(message) => message,
-                    Err(e) => format!("OBS plugin install failed: {e}"),
-                });
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.obs_rx = None;
+                    self.obs_status = Some(match result {
+                        Ok(message) => message,
+                        Err(e) => format!("OBS plugin install failed: {e}"),
+                    });
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.obs_rx = None;
+                    self.obs_status = Some("OBS plugin install stopped unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -1268,7 +1409,9 @@ fn obs_plugin_asset() -> &'static str {
 fn obs_plugin_dir() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA").map(|appdata| {
+        // OBS on Windows loads third-party plugins from ProgramData, not
+        // the per-user AppData folder.
+        std::env::var_os("ProgramData").map(|appdata| {
             std::path::PathBuf::from(appdata)
                 .join("obs-studio")
                 .join("plugins")
@@ -1345,6 +1488,9 @@ fn download_and_install_obs_plugin() -> Result<String, String> {
     }
     let dir = obs_plugin_dir().ok_or("could not locate the OBS plugin folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    let target = dir.join("camera-link.dll");
+    #[cfg(not(target_os = "windows"))]
     let target = dir.join(asset);
     std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
     Ok(format!(
@@ -1405,8 +1551,11 @@ impl App {
         if !self.driver_waiting {
             return;
         }
+        // Result file from the elevated helper wins when present.
         if let Ok(text) = std::fs::read_to_string(driver_result_path()) {
             self.driver_waiting = false;
+            self.driver_waiting_since = None;
+            self.driver_rx = None;
             let _ = std::fs::remove_file(driver_result_path());
             if text.starts_with("ok") {
                 self.error = None;
@@ -1419,23 +1568,67 @@ impl App {
                     text.lines().skip(1).collect::<Vec<_>>().join("\n")
                 ));
             }
+            return;
+        }
+        if let Some(rx) = &self.driver_rx {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    // Helper exited; give the result file a brief grace
+                    // period, handled by the timeout below.
+                    self.driver_rx = None;
+                }
+                Ok(Err(error)) => {
+                    self.driver_waiting = false;
+                    self.driver_waiting_since = None;
+                    self.driver_rx = None;
+                    self.error = Some(error);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.driver_waiting = false;
+                    self.driver_waiting_since = None;
+                    self.driver_rx = None;
+                    self.error = Some("Driver setup stopped unexpectedly.".into());
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self
+            .driver_waiting_since
+            .is_some_and(|since| since.elapsed() > Duration::from_secs(300))
+        {
+            self.driver_waiting = false;
+            self.driver_waiting_since = None;
+            self.driver_rx = None;
+            self.error = Some(
+                "Driver setup timed out after 5 minutes. Click Install Windows driver to retry."
+                    .into(),
+            );
         }
     }
 
     fn poll_adb_download(&mut self) {
         if let Some(rx) = &self.adb_rx {
-            if let Ok(result) = rx.try_recv() {
-                self.adb_rx = None;
-                match result {
-                    Ok(adb_path) => {
-                        std::env::set_var("CAMERA_LINK_ADB", &adb_path);
-                        self.status = "Platform-tools ready. Connecting through ADB… \
-                                       (USB debugging must be on, accept the prompt on the phone)"
-                            .into();
-                        self.connect_adb();
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.adb_rx = None;
+                    match result {
+                        Ok(adb_path) => {
+                            std::env::set_var("CAMERA_LINK_ADB", &adb_path);
+                            self.status = "Platform-tools ready. Connecting through ADB… \
+                                           (USB debugging must be on, accept the prompt on the phone)"
+                                .into();
+                            self.connect_adb();
+                        }
+                        Err(e) => self.error = Some(e),
                     }
-                    Err(e) => self.error = Some(e),
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.adb_rx = None;
+                    self.error = Some("ADB platform-tools setup stopped unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }

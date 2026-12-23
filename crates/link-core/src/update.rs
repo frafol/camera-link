@@ -43,22 +43,25 @@ struct Asset {
 fn platform_asset_suffixes() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
-        &["windows-x64-setup.exe", "windows-x64.msi", ".exe", ".msi"]
+        &["camera-link-windows-x64-setup.exe"]
     }
     #[cfg(target_os = "macos")]
     {
-        &["macos-arm64.dmg", "macos-x64.dmg", ".dmg", ".pkg"]
+        &["camera-link-macos-arm64.dmg"]
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        &["linux-x64.AppImage", "linux-x64.deb", ".AppImage", ".deb"]
+        &[
+            "camera-link-linux-x64.AppImage",
+            "camera-link-linux-x64.deb",
+        ]
     }
 }
 
 fn pick_asset<'a>(assets: &'a [Asset], suffixes: &[&str]) -> Option<&'a Asset> {
     suffixes
         .iter()
-        .find_map(|suffix| assets.iter().find(|asset| asset.name.ends_with(suffix)))
+        .find_map(|suffix| assets.iter().find(|asset| asset.name == *suffix))
 }
 
 /// Returns the newest stable release when it is newer than `current_version`.
@@ -67,6 +70,7 @@ pub fn check_for_update(current_version: &str) -> Result<Option<UpdateInfo>, Str
         ureq::get("https://api.github.com/repos/frafol/camera-link/releases/latest")
             .set("Accept", "application/vnd.github+json")
             .set("User-Agent", "Camera-Link-UpdateChecker")
+            .timeout(std::time::Duration::from_secs(20))
             .call()
             .map_err(|e| e.to_string())?
             .into_json()
@@ -108,6 +112,7 @@ pub fn download_and_verify(update: &UpdateInfo) -> Result<PathBuf, String> {
 
     let sums = ureq::get(checksums_url)
         .set("User-Agent", "Camera-Link-UpdateChecker")
+        .timeout(std::time::Duration::from_secs(60))
         .call()
         .map_err(|e| e.to_string())?
         .into_string()
@@ -117,6 +122,7 @@ pub fn download_and_verify(update: &UpdateInfo) -> Result<PathBuf, String> {
 
     let response = ureq::get(asset_url)
         .set("User-Agent", "Camera-Link-UpdateChecker")
+        .timeout(std::time::Duration::from_secs(60))
         .call()
         .map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
