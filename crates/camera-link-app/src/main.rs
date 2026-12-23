@@ -593,41 +593,104 @@ impl eframe::App for App {
 impl App {
     fn content(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let time = ctx.input(|i| i.time) as f32;
-        // Top navigation bar with lens mark, animated pill tabs, and live status badge.
+        // Clean two-row header: brand + status pill on top, segmented nav tabs below.
+        // Keeping them separate prevents any overlap on translated labels (e.g. Italian).
+        ui.horizontal(|ui| {
+            let (mark, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(mark.center(), 12.5, theme::PRIMARY_CONTAINER);
+            ui.painter()
+                .circle_stroke(mark.center(), 10.0, egui::Stroke::new(2.0, theme::PRIMARY));
+            ui.painter()
+                .circle_filled(mark.center(), 4.2, theme::PRIMARY);
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("CAMERA LINK")
+                    .strong()
+                    .size(18.0)
+                    .color(theme::ON_SURFACE),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let streaming = self.phase == Phase::Streaming;
+                let busy = self.phase == Phase::Scanning
+                    || self.phase == Phase::Connecting
+                    || self.driver_waiting;
+                let (dot_color, pill_bg, status_label) = if streaming {
+                    (theme::SUCCESS, theme::SUCCESS_CONTAINER, "Live")
+                } else if busy {
+                    (theme::WARNING, theme::SURFACE_CONTAINER_HIGH, "Working…")
+                } else {
+                    (
+                        theme::OUTLINE,
+                        theme::SURFACE_CONTAINER_HIGH,
+                        "Not connected",
+                    )
+                };
+                egui::Frame::new()
+                    .fill(pill_bg)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if streaming {
+                            theme::SUCCESS.gamma_multiply(0.45)
+                        } else {
+                            theme::OUTLINE_VARIANT
+                        },
+                    ))
+                    .corner_radius(egui::CornerRadius::same(99))
+                    .inner_margin(egui::Margin::symmetric(14, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (dot, _) = ui
+                                .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            let pulse = if streaming || busy {
+                                (time * 3.5).sin() * 0.5 + 0.5
+                            } else {
+                                0.0
+                            };
+                            if streaming || busy {
+                                ui.painter().circle_filled(
+                                    dot.center(),
+                                    5.0 + pulse * 3.0,
+                                    dot_color.gamma_multiply(0.28),
+                                );
+                            }
+                            ui.painter().circle_filled(dot.center(), 4.2, dot_color);
+                            ui.label(
+                                egui::RichText::new(self.i18n.t(status_label))
+                                    .color(if streaming {
+                                        theme::SUCCESS
+                                    } else {
+                                        theme::ON_SURFACE_VARIANT
+                                    })
+                                    .strong()
+                                    .size(14.0),
+                            );
+                        });
+                    });
+            });
+        });
+        ui.add_space(10.0);
+        // Full-width segmented pill navigation bar.
         egui::Frame::new()
             .fill(theme::SURFACE_CONTAINER)
             .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-            .corner_radius(egui::CornerRadius::same(18))
-            .inner_margin(egui::Margin::symmetric(16, 10))
+            .corner_radius(egui::CornerRadius::same(16))
+            .inner_margin(egui::Margin::same(5))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let (mark, _) =
-                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                    ui.painter().circle_stroke(
-                        mark.center(),
-                        9.0,
-                        egui::Stroke::new(2.0, theme::PRIMARY),
-                    );
-                    ui.painter()
-                        .circle_filled(mark.center(), 4.0, theme::PRIMARY);
-                    ui.label(
-                        egui::RichText::new("CAMERA LINK")
-                            .strong()
-                            .size(16.5)
-                            .color(theme::ON_SURFACE),
-                    );
-                    ui.add_space(14.0);
-                    for (section, label) in [
-                        (Section::Devices, "Devices"),
-                        (Section::Preview, "Preview"),
-                        (Section::Obs, "OBS"),
-                        (Section::Updates, "Updates"),
-                        (Section::Settings, "Settings"),
-                    ] {
+                let tabs = [
+                    (Section::Devices, "Devices"),
+                    (Section::Preview, "Preview"),
+                    (Section::Obs, "OBS"),
+                    (Section::Updates, "Updates"),
+                    (Section::Settings, "Settings"),
+                ];
+                ui.columns(tabs.len(), |cols| {
+                    for (col, (section, label)) in cols.iter_mut().zip(tabs) {
                         let active = self.section == section;
                         let anim =
                             ctx.animate_bool_responsive(egui::Id::new(("nav-tab", label)), active);
-                        let bg = theme::SURFACE_CONTAINER_HIGH.gamma_multiply(anim);
+                        let bg = theme::PRIMARY_CONTAINER.gamma_multiply(anim);
                         let text_color = if active {
                             theme::PRIMARY
                         } else {
@@ -635,77 +698,25 @@ impl App {
                         };
                         let button = egui::Button::new(
                             egui::RichText::new(self.i18n.t(label))
-                                .size(15.5)
+                                .size(15.0)
                                 .color(text_color)
                                 .strong(),
                         )
                         .fill(bg)
                         .stroke(if active {
-                            egui::Stroke::new(1.0, theme::PRIMARY.gamma_multiply(0.35 * anim))
+                            egui::Stroke::new(1.0, theme::PRIMARY.gamma_multiply(0.4 * anim))
                         } else {
                             egui::Stroke::NONE
                         })
-                        .corner_radius(egui::CornerRadius::same(12));
-                        if ui.add(button).clicked() {
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .min_size(egui::vec2(col.available_width(), 38.0));
+                        if col.add(button).clicked() {
                             self.section = section;
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let streaming = self.phase == Phase::Streaming;
-                        let busy = self.phase == Phase::Scanning
-                            || self.phase == Phase::Connecting
-                            || self.driver_waiting;
-                        let (dot_color, pill_bg, status_label) = if streaming {
-                            (theme::SUCCESS, theme::SUCCESS_CONTAINER, "Live")
-                        } else if busy {
-                            (theme::WARNING, theme::SURFACE_CONTAINER_HIGH, "Working…")
-                        } else {
-                            (
-                                theme::OUTLINE,
-                                theme::SURFACE_CONTAINER_HIGH,
-                                "Not connected",
-                            )
-                        };
-                        egui::Frame::new()
-                            .fill(pill_bg)
-                            .corner_radius(egui::CornerRadius::same(99))
-                            .inner_margin(egui::Margin::symmetric(12, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 7.0;
-                                    let (dot, _) = ui.allocate_exact_size(
-                                        egui::vec2(10.0, 10.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let pulse = if streaming || busy {
-                                        (time * 3.5).sin() * 0.5 + 0.5
-                                    } else {
-                                        0.0
-                                    };
-                                    if streaming || busy {
-                                        ui.painter().circle_filled(
-                                            dot.center(),
-                                            5.0 + pulse * 3.0,
-                                            dot_color.gamma_multiply(0.28),
-                                        );
-                                    }
-                                    ui.painter().circle_filled(dot.center(), 4.2, dot_color);
-                                    ui.label(
-                                        egui::RichText::new(self.i18n.t(status_label))
-                                            .color(if streaming {
-                                                theme::SUCCESS
-                                            } else {
-                                                theme::ON_SURFACE_VARIANT
-                                            })
-                                            .strong()
-                                            .size(14.0),
-                                    );
-                                });
-                            });
-                    });
                 });
             });
-        ui.add_space(12.0);
+        ui.add_space(14.0);
         match self.section {
             Section::Obs => {
                 theme::card(ui, |ui| {
