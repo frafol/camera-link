@@ -48,6 +48,7 @@ enum Section {
     Preview,
     Obs,
     Updates,
+    Settings,
 }
 
 #[derive(PartialEq)]
@@ -85,6 +86,8 @@ struct App {
     i18n: i18n::I18n,
     obs_status: Option<String>,
     obs_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    adb_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
+    driver_waiting: bool,
 }
 
 impl App {
@@ -116,6 +119,8 @@ impl App {
             i18n: i18n::I18n::new(),
             obs_status: None,
             obs_rx: None,
+            adb_rx: None,
+            driver_waiting: false,
         }
     }
 
@@ -336,6 +341,8 @@ impl eframe::App for App {
         ctx.set_theme(egui::Theme::Dark);
         self.i18n.poll();
         self.poll_obs_plugin();
+        self.poll_driver_result();
+        self.poll_adb_download();
         self.check_update();
         self.poll_update();
         self.poll_session(ctx);
@@ -377,6 +384,7 @@ impl App {
                 (Section::Preview, "Preview"),
                 (Section::Obs, "OBS"),
                 (Section::Updates, "Updates"),
+                (Section::Settings, "Settings"),
             ] {
                 let active = self.section == section;
                 let button = egui::Button::new(
@@ -420,30 +428,6 @@ impl App {
                     .size(15.0),
                 );
             });
-        });
-        ui.horizontal(|ui| {
-            ui.label("Language:");
-            let current = i18n::LANGUAGES
-                .iter()
-                .find(|(code, _)| *code == self.i18n.code)
-                .map(|(_, name)| *name)
-                .unwrap_or("English");
-            egui::ComboBox::from_id_salt("language")
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for (code, name) in i18n::LANGUAGES {
-                        if ui
-                            .selectable_label(self.i18n.code == *code, *name)
-                            .clicked()
-                        {
-                            self.i18n.select(code);
-                        }
-                    }
-                });
-            if self.i18n.downloading {
-                ui.spinner();
-                ui.label("Downloading translation…");
-            }
         });
         ui.add_space(10.0);
         match self.section {
@@ -521,6 +505,52 @@ impl App {
                 });
                 return;
             }
+            Section::Settings => {
+                theme::card(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(self.i18n.t("Settings"))
+                            .strong()
+                            .size(20.0),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Language").size(16.5));
+                        let current = i18n::LANGUAGES
+                            .iter()
+                            .find(|(code, _)| *code == self.i18n.code)
+                            .map(|(_, name)| *name)
+                            .unwrap_or("English");
+                        egui::ComboBox::from_id_salt("language")
+                            .selected_text(egui::RichText::new(current).size(16.5))
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for (code, name) in i18n::LANGUAGES {
+                                    if ui
+                                        .selectable_label(
+                                            self.i18n.code == *code,
+                                            egui::RichText::new(*name).size(16.5),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.i18n.select(code);
+                                    }
+                                }
+                            });
+                        if self.i18n.downloading {
+                            ui.spinner();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "English is built in. Other languages are downloaded from the Camera Link repository and cached.",
+                        )
+                        .color(theme::ON_SURFACE_VARIANT)
+                        .size(15.0),
+                    );
+                });
+                return;
+            }
             _ => {}
         }
         // Hero: tonal gradient circles + wordmark, animated while scanning.
@@ -558,17 +588,17 @@ impl App {
         painter.circle_filled(center, 13.0, theme::PRIMARY);
         painter.circle_filled(center, 6.0, theme::ON_PRIMARY);
         painter.text(
-            egui::pos2(hero.left() + 150.0, hero.center().y - 26.0),
+            egui::pos2(hero.left() + 150.0, hero.center().y - 22.0),
             egui::Align2::LEFT_CENTER,
             "Camera Link",
-            egui::FontId::proportional(34.0),
+            egui::FontId::proportional(36.0),
             theme::ON_SURFACE,
         );
         painter.text(
-            egui::pos2(hero.left() + 152.0, hero.center().y + 14.0),
+            egui::pos2(hero.left() + 151.0, hero.center().y + 20.0),
             egui::Align2::LEFT_CENTER,
             "USB live view · no debugging · no tethering",
-            egui::FontId::proportional(15.0),
+            egui::FontId::proportional(16.5),
             theme::ON_SURFACE_VARIANT,
         );
         ui.add_space(14.0);
@@ -691,20 +721,23 @@ impl App {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-                if theme::filled_button(ui, self.i18n.t("Scan for phone")).clicked() {
-                    self.scan();
+            if theme::filled_button(ui, self.i18n.t("Scan for phone")).clicked() {
+                self.scan();
+            }
+            if ui.button(self.i18n.t("Use ADB fallback instead")).clicked() {
+                if adb::adb_available() {
+                    self.connect_adb();
+                } else {
+                    self.status = "Downloading Android platform-tools from Google…".into();
+                    self.error = None;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.adb_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(download_platform_tools());
+                    });
                 }
-                if ui.button(self.i18n.t("Use ADB fallback instead")).clicked() {
-                    if adb::adb_available() {
-                        self.connect_adb();
-                    } else {
-                        self.error = Some(
-                            "ADB fallback needs Android platform-tools (adb) on this computer                              and USB debugging on the phone. The Camera Link USB mode needs neither."
-                                .into(),
-                        );
-                    }
-                }
-            });
+            }
+        });
         ui.add_space(8.0);
 
         let candidates = self.candidates.clone();
@@ -802,10 +835,34 @@ fn install_driver(vid_hex: &str, pid_hex: &str) -> i32 {
         let vid = u16::from_str_radix(vid_hex, 16).unwrap_or(0);
         let pid = u16::from_str_radix(pid_hex, 16).unwrap_or(0);
         // Also bind the accessory-mode identity the phone re-enumerates as.
-        let phone = wdi_rs::DriverInstaller::for_device(vid, pid).install();
-        let accessory = wdi_rs::DriverInstaller::for_device(0x18D1, 0x2D00).install();
-        let accessory_adb = wdi_rs::DriverInstaller::for_device(0x18D1, 0x2D01).install();
-        if phone.is_ok() && accessory.is_ok() && accessory_adb.is_ok() {
+        let results = [
+            (
+                "phone",
+                wdi_rs::DriverInstaller::for_device(vid, pid).install(),
+            ),
+            (
+                "accessory",
+                wdi_rs::DriverInstaller::for_device(0x18D1, 0x2D00).install(),
+            ),
+            (
+                "accessory-adb",
+                wdi_rs::DriverInstaller::for_device(0x18D1, 0x2D01).install(),
+            ),
+        ];
+        let ok = results.iter().all(|(_, r)| r.is_ok());
+        let report = results
+            .iter()
+            .map(|(name, r)| match r {
+                Ok(()) => format!("{name}: ok"),
+                Err(e) => format!("{name}: {e:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = std::fs::write(
+            driver_result_path(),
+            format!("{}\n{report}", if ok { "ok" } else { "error" }),
+        );
+        if ok {
             0
         } else {
             1
@@ -830,6 +887,8 @@ impl App {
                         vid,
                         pid
                     );
+                    let _ = std::fs::remove_file(driver_result_path());
+                    self.driver_waiting = true;
                     match std::process::Command::new("powershell")
                         .args(["-NoProfile", "-Command", &script])
                         .spawn()
@@ -976,4 +1035,92 @@ fn download_and_install_obs_plugin() -> Result<String, String> {
         "OBS plugin installed and SHA-256 verified: {}. Restart OBS, then add Sources → + → Camera Link.",
         target.display()
     ))
+}
+
+fn driver_result_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("camera-link-driver-result.txt")
+}
+
+fn download_platform_tools() -> Result<std::path::PathBuf, String> {
+    let (url, exe) = if cfg!(target_os = "windows") {
+        (
+            "https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
+            "adb.exe",
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip",
+            "adb",
+        )
+    } else {
+        (
+            "https://dl.google.com/android/repository/platform-tools-latest-linux.zip",
+            "adb",
+        )
+    };
+    let dir = std::env::temp_dir().join("camera-link-platform-tools");
+    let adb = dir.join("platform-tools").join(exe);
+    if adb.exists() {
+        return Ok(adb);
+    }
+    let mut bytes = Vec::new();
+    ureq::get(url)
+        .timeout(std::time::Duration::from_secs(120))
+        .call()
+        .map_err(|e| format!("platform-tools download failed: {e}"))?
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("platform-tools archive invalid: {e}"))?;
+    archive
+        .extract(&dir)
+        .map_err(|e| format!("platform-tools extract failed: {e}"))?;
+    if adb.exists() {
+        Ok(adb)
+    } else {
+        Err("adb not found after platform-tools download".into())
+    }
+}
+
+impl App {
+    fn poll_driver_result(&mut self) {
+        if !self.driver_waiting {
+            return;
+        }
+        if let Ok(text) = std::fs::read_to_string(driver_result_path()) {
+            self.driver_waiting = false;
+            let _ = std::fs::remove_file(driver_result_path());
+            if text.starts_with("ok") {
+                self.error = None;
+                self.status =
+                    "Windows driver installed. Reconnect the cable, then scan again.".into();
+                self.scan();
+            } else {
+                self.error = Some(format!(
+                    "Driver installation did not complete:\n{}",
+                    text.lines().skip(1).collect::<Vec<_>>().join("\n")
+                ));
+            }
+        }
+    }
+
+    fn poll_adb_download(&mut self) {
+        if let Some(rx) = &self.adb_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.adb_rx = None;
+                match result {
+                    Ok(adb_path) => {
+                        std::env::set_var("CAMERA_LINK_ADB", &adb_path);
+                        self.status = "Platform-tools ready. Connecting through ADB… \
+                                       (USB debugging must be on, accept the prompt on the phone)"
+                            .into();
+                        self.connect_adb();
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
+    }
 }

@@ -13,8 +13,12 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
+pub fn adb_program() -> std::ffi::OsString {
+    std::env::var_os("CAMERA_LINK_ADB").unwrap_or_else(|| "adb".into())
+}
+
 pub fn adb_available() -> bool {
-    Command::new("adb")
+    Command::new(adb_program())
         .arg("version")
         .output()
         .map(|o| o.status.success())
@@ -41,7 +45,7 @@ fn run(
     events: &mpsc::Sender<LinkEvent>,
     control: &mpsc::Receiver<Packet>,
 ) -> Result<(), String> {
-    let reverse = Command::new("adb")
+    let reverse = Command::new(adb_program())
         .args(["reverse", &format!("tcp:{port}"), &format!("tcp:{port}")])
         .output()
         .map_err(|e| format!("cannot run adb: {e}"))?;
