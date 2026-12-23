@@ -5,22 +5,27 @@ use eframe::egui;
 
 pub const PRIMARY: egui::Color32 = egui::Color32::from_rgb(0xA8, 0xC7, 0xFA);
 pub const ON_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0x0A, 0x30, 0x5F);
-pub const SURFACE: egui::Color32 = egui::Color32::from_rgb(0x13, 0x13, 0x18);
-pub const SURFACE_CONTAINER: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x1F, 0x26);
+pub const SURFACE: egui::Color32 = egui::Color32::from_rgb(0x10, 0x10, 0x14);
+pub const SURFACE_CONTAINER: egui::Color32 = egui::Color32::from_rgb(0x1C, 0x1C, 0x22);
 pub const ON_SURFACE: egui::Color32 = egui::Color32::from_rgb(0xE3, 0xE2, 0xE9);
 pub const ON_SURFACE_VARIANT: egui::Color32 = egui::Color32::from_rgb(0xC4, 0xC6, 0xD0);
 pub const OUTLINE: egui::Color32 = egui::Color32::from_rgb(0x8E, 0x90, 0x99);
 pub const ERROR: egui::Color32 = egui::Color32::from_rgb(0xF2, 0xB8, 0xB5);
 
 pub fn apply(ctx: &egui::Context) {
+    // Force the dark Material You scheme: following the OS theme made the
+    // tonal surfaces unreadable on light-mode Windows.
+    ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = SURFACE;
+    visuals.faint_bg_color = SURFACE_CONTAINER;
+    visuals.extreme_bg_color = SURFACE;
     visuals.window_fill = SURFACE_CONTAINER;
     visuals.override_text_color = Some(ON_SURFACE);
     visuals.widgets.noninteractive.bg_fill = SURFACE_CONTAINER;
     visuals.widgets.inactive.bg_fill = SURFACE_CONTAINER;
     visuals.widgets.inactive.fg_stroke.color = ON_SURFACE;
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x2A, 0x2B, 0x34);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x2E, 0x2E, 0x38);
     visuals.widgets.active.bg_fill = PRIMARY;
     visuals.widgets.active.fg_stroke.color = ON_PRIMARY;
     visuals.selection.bg_fill = PRIMARY;

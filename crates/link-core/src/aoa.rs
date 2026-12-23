@@ -16,6 +16,14 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 pub const GOOGLE_VID: u16 = 0x18D1;
+
+/// USB vendor IDs of common Android manufacturers (Motorola, Samsung,
+/// Google, Xiaomi, OnePlus, Huawei, Sony, LG, HTC, ASUS, Nokia/HMD, OPPO,
+/// vivo, realme, Nothing, Fairphone, Lenovo, ZTE, TCL, Honor).
+const ANDROID_VENDOR_IDS: &[u16] = &[
+    0x22B8, 0x04E8, 0x18D1, 0x2717, 0x2A70, 0x12D1, 0x0FCE, 0x1004, 0x0BB4, 0x0B05, 0x0421, 0x22D9,
+    0x2D95, 0x2E04, 0x17EF, 0x19D2, 0x1BBB, 0x339B,
+];
 pub const ACCESSORY_PID: u16 = 0x2D00;
 pub const ACCESSORY_ADB_PID: u16 = 0x2D01;
 
@@ -34,6 +42,10 @@ pub struct UsbCandidate {
     pub address: u8,
     pub already_accessory: bool,
     pub name: String,
+    /// True when the device looks like an Android phone but the AOA probe
+    /// could not run, typically because Windows bound it to the MTP driver
+    /// instead of WinUSB. Connecting may still work after driver setup.
+    pub needs_driver_setup: bool,
 }
 
 /// Lists USB devices that could be an Android phone: already in accessory
@@ -51,7 +63,12 @@ pub fn scan() -> Result<Vec<UsbCandidate>, String> {
         let already_accessory =
             vid == GOOGLE_VID && (pid == ACCESSORY_PID || pid == ACCESSORY_ADB_PID);
         let aoa_capable = already_accessory || probe_aoa(&device).is_some();
-        if !aoa_capable {
+        // On Windows the phone is usually bound to the MTP driver, so opening
+        // it for the probe fails even though it is right there. Still list
+        // known Android vendors so the UI can explain the driver step instead
+        // of claiming no phone exists.
+        let known_android = ANDROID_VENDOR_IDS.contains(&vid);
+        if !aoa_capable && !known_android {
             continue;
         }
         let name = device
@@ -66,6 +83,7 @@ pub fn scan() -> Result<Vec<UsbCandidate>, String> {
             address: device.address(),
             already_accessory,
             name,
+            needs_driver_setup: !aoa_capable,
         });
     }
     Ok(candidates)

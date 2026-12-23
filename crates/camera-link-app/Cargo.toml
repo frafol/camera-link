@@ -20,5 +20,14 @@ openh264 = "0.6"
 product-name = "Camera Link"
 identifier = "it.frafol.camera-link"
 category = "Photography"
-short-description = "Plug-and-play USB live view for the Camera app"
+authors = ["Francesco"]
+publisher = "frafol"
+homepage = "https://github.com/frafol/camera-link"
+description = "Plug-and-play USB live view for the Camera app"
 long-description = "Connect your phone with a USB cable and see its camera on this computer, in the app or in OBS. No USB debugging and no tethering: Android Open Accessory transport with an ADB fallback."
+
+[package.metadata.packager.deb]
+depends = ["libusb-1.0-0"]
+
+[package.metadata.packager.nsis]
+installer-mode = "perMachine"
