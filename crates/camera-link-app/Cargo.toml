@@ -23,6 +23,7 @@ category = "Photography"
 authors = ["Francesco"]
 publisher = "frafol"
 homepage = "https://github.com/frafol/camera-link"
+icons = ["icons/icon.png"]
 description = "Plug-and-play USB live view for the Camera app"
 long-description = "Connect your phone with a USB cable and see its camera on this computer, in the app or in OBS. No USB debugging and no tethering: Android Open Accessory transport with an ADB fallback."
 
