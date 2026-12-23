@@ -157,6 +157,18 @@ pub fn decode_packet(payload: &[u8]) -> Result<Packet, ProtocolError> {
     })
 }
 
+/// True when `bytes` plausibly begins a phone-to-desktop message: a sane
+/// length followed by a config, key frame or delta frame type. Used to
+/// resynchronise when reading starts in the middle of a transmission.
+pub fn starts_message(bytes: &[u8]) -> bool {
+    let Some(&[a, b, c, d, kind]) = bytes.get(..5) else {
+        return false;
+    };
+    let len = u32::from_be_bytes([a, b, c, d]) as usize;
+    (1..=MAX_PACKET_BYTES).contains(&len)
+        && matches!(kind, PACKET_CONFIG | PACKET_KEY_FRAME | PACKET_DELTA_FRAME)
+}
+
 /// Incremental decoder for the length-prefixed bulk stream. USB bulk reads do
 /// not respect message boundaries, so bytes are fed in as they arrive.
 #[derive(Default)]
@@ -199,6 +211,19 @@ impl MessageDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_message_start() {
+        let frame = encode_message(&Packet::Frame {
+            key: true,
+            pts_us: 1,
+            data: vec![0, 0, 0, 1, 0x65],
+        });
+        assert!(starts_message(&frame));
+        assert!(!starts_message(&frame[1..]));
+        assert!(!starts_message(&frame[..4]));
+        assert!(!starts_message(&[0, 0, 0, 1, 0x65, 0x88]));
+    }
 
     #[test]
     fn config_round_trip() {

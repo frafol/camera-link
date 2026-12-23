@@ -8,7 +8,7 @@
 //! the Android app (`res/xml/accessory_filter.xml`).
 
 use crate::{LinkEvent, LinkSession, TransportKind};
-use link_protocol::{encode_message, MessageDecoder, Packet};
+use link_protocol::{encode_message, starts_message, MessageDecoder, Packet};
 use rusb::{
     Context, Device, DeviceHandle, Direction, Recipient, RequestType, TransferType, UsbContext,
 };
@@ -323,19 +323,19 @@ fn find_existing_accessory(context: &Context) -> Option<Device<Context>> {
 
 /// Guards against sending AOA START (53) repeatedly within a short window,
 /// which causes Android to fire USB_ACCESSORY_ATTACHED and re-open the Camera
-/// app multiple times.
-fn can_send_aoa_start() -> bool {
-    use std::sync::Mutex;
-    static LAST_START: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut guard = LAST_START.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if let Some(prev) = *guard {
-        if now.duration_since(prev) < Duration::from_secs(15) {
-            return false;
-        }
-    }
-    *guard = Some(now);
-    true
+/// app multiple times. Only a START that succeeded arms the cooldown, so a
+/// failed attempt can be retried immediately.
+static LAST_START: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn start_recently_sent() -> bool {
+    LAST_START
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|sent| sent.elapsed() < Duration::from_secs(15))
+}
+
+fn mark_start_sent() {
+    *LAST_START.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
 fn run(
@@ -348,7 +348,7 @@ fn run(
     // re-sending START fires USB_ACCESSORY_ATTACHED again on Android and opens
     // the Camera app repeatedly.
     let mut accessory = find_existing_accessory(&context);
-    if accessory.is_none() && !candidate.already_accessory && can_send_aoa_start() {
+    if accessory.is_none() && !candidate.already_accessory && !start_recently_sent() {
         let device = find_device(
             &context,
             candidate.bus,
@@ -358,6 +358,7 @@ fn run(
         )
         .ok_or("phone disappeared before accessory switch")?;
         start_accessory_mode(&device)?;
+        mark_start_sent();
         drop(device);
         // Give the phone a moment to detach and re-enumerate in accessory mode.
         std::thread::sleep(Duration::from_millis(400));
@@ -437,14 +438,17 @@ fn run(
     loop {
         match handle.write_bulk(endpoints.write, &hello, Duration::from_millis(500)) {
             Ok(_) => break,
-            Err(rusb::Error::Timeout) | Err(rusb::Error::Io) | Err(rusb::Error::Pipe)
+            Err(error @ (rusb::Error::Timeout | rusb::Error::Io | rusb::Error::Pipe))
                 if Instant::now() < deadline =>
             {
                 // The phone only opens the accessory stream once LIVE is
                 // started in USB (Camera Link) mode; until then bulk writes
-                // stall or fail with I/O errors. Clear any endpoint halt
-                // and keep waiting for the user.
-                let _ = handle.clear_halt(endpoints.write);
+                // stall or fail with I/O errors. Keep waiting for the user,
+                // clearing the endpoint only when it is really halted: a
+                // clear on a healthy pipe resets its data toggle.
+                if error == rusb::Error::Pipe {
+                    let _ = handle.clear_halt(endpoints.write);
+                }
                 match control.try_recv() {
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     _ => std::thread::sleep(Duration::from_millis(250)),
@@ -465,6 +469,10 @@ fn run(
 
     let mut decoder = MessageDecoder::new();
     let mut buffer = vec![0u8; 64 * 1024];
+    // Reconnecting while the phone is already transmitting can start reading
+    // in the middle of a message: skip until a read begins on a header.
+    let mut synced = false;
+    let sync_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         loop {
             match control.try_recv() {
@@ -487,6 +495,15 @@ fn run(
         }
         match handle.read_bulk(endpoints.read, &mut buffer, Duration::from_millis(250)) {
             Ok(read) if read > 0 => {
+                if !synced {
+                    if !starts_message(&buffer[..read]) {
+                        if Instant::now() > sync_deadline {
+                            return Err("protocol error: no valid data from the phone".into());
+                        }
+                        continue;
+                    }
+                    synced = true;
+                }
                 decoder.feed(&buffer[..read]);
                 loop {
                     match decoder.next_packet() {
@@ -496,7 +513,16 @@ fn run(
                             }
                         }
                         Ok(None) => break,
-                        Err(error) => return Err(format!("protocol error: {error}")),
+                        Err(_) => {
+                            decoder = MessageDecoder::new();
+                            synced = false;
+                            let _ = handle.write_bulk(
+                                endpoints.write,
+                                &encode_message(&Packet::RequestKeyframe),
+                                Duration::from_millis(500),
+                            );
+                            break;
+                        }
                     }
                 }
             }

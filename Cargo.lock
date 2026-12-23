@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "camera-link-app"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "eframe",
  "egui",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "link-core"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "link-protocol",
  "rusb",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "link-protocol"
-version = "0.2.8"
+version = "0.2.9"
 
 [[package]]
 name = "linux-raw-sys"

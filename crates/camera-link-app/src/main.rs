@@ -31,14 +31,61 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Camera Link",
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
             Ok(Box::new(App::new()))
         }),
-    )
+    );
+    match result {
+        Ok(()) => terminate_process(),
+        error => error,
+    }
+}
+
+/// Ends the process without running DLL detach handlers or destructors. On
+/// Windows `std::process::exit` can deadlock while a USB thread is inside
+/// libusb/UsbDk (scan or connection in progress), leaving a windowless
+/// process behind.
+fn terminate_process() -> ! {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+        }
+        // SAFETY: the pseudo handle of the current process is always valid.
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        // SAFETY: _exit has no preconditions.
+        unsafe { _exit(0) }
+    }
+    #[allow(unreachable_code)]
+    {
+        std::process::exit(0)
+    }
+}
+
+/// Armed as soon as the window is asked to close: if the normal shutdown
+/// stalls (renderer or USB driver), the process is terminated anyway.
+fn arm_exit_watchdog() {
+    static ARMED: std::sync::Once = std::sync::Once::new();
+    ARMED.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            terminate_process();
+        });
+    });
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -535,17 +582,17 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Ensure background USB/OBS/HTTP threads never keep the process alive
+        // Ensure background USB/OBS threads never keep the process alive
         // in Task Manager after the window is closed.
-        self.session = None;
-        self.connect_rx = None;
-        self.scan_rx = None;
-        std::process::exit(0);
+        terminate_process();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe reapplies the OS theme; pin ours every frame.
         ctx.set_theme(egui::Theme::Dark);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            arm_exit_watchdog();
+        }
         self.i18n.poll();
         self.poll_obs_plugin();
         self.poll_usb_operations();
