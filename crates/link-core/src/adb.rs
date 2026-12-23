@@ -1,6 +1,7 @@
 //! ADB fallback transport.
 //!
-//! Runs `adb reverse tcp:<port> tcp:<port>` and connects to the phone's
+//! Runs `adb forward tcp:<port> tcp:<port>` (the companion server lives on
+//! the phone) and connects to the phone's
 //! loopback companion WebSocket (`/companion`, no token: the server binds
 //! 127.0.0.1 only and is reachable solely through the cable). Requires USB
 //! debugging, which is exactly why this is the fallback and not the default.
@@ -11,14 +12,26 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::Command;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn adb_program() -> std::ffi::OsString {
     std::env::var_os("CAMERA_LINK_ADB").unwrap_or_else(|| "adb".into())
 }
 
+pub fn adb_command() -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut command = Command::new(adb_program());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 pub fn adb_available() -> bool {
-    Command::new(adb_program())
+    adb_command()
         .arg("version")
         .output()
         .map(|o| o.status.success())
@@ -45,17 +58,80 @@ fn run(
     events: &mpsc::Sender<LinkEvent>,
     control: &mpsc::Receiver<Packet>,
 ) -> Result<(), String> {
-    let reverse = Command::new(adb_program())
-        .args(["reverse", &format!("tcp:{port}"), &format!("tcp:{port}")])
+    let serial = pick_device()?;
+    let forward = adb_command()
+        .args([
+            "-s",
+            &serial,
+            "forward",
+            &format!("tcp:{port}"),
+            &format!("tcp:{port}"),
+        ])
         .output()
         .map_err(|e| format!("cannot run adb: {e}"))?;
-    if !reverse.status.success() {
+    if !forward.status.success() {
         return Err(format!(
-            "adb reverse failed: {}",
-            String::from_utf8_lossy(&reverse.stderr).trim()
+            "adb forward failed: {}",
+            String::from_utf8_lossy(&forward.stderr).trim()
         ));
     }
+    let result = run_forwarded(port, events, control);
+    // Always drop the forward again, whatever happened to the session.
+    let _ = adb_command()
+        .args(["-s", &serial, "forward", "--remove", &format!("tcp:{port}")])
+        .output();
+    result
+}
 
+/// Picks the first authorized device; explains unauthorized / missing ones.
+fn pick_device() -> Result<String, String> {
+    let output = adb_command()
+        .arg("devices")
+        .output()
+        .map_err(|e| format!("cannot run adb: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "adb devices failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_devices(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_devices(text: &str) -> Result<String, String> {
+    let mut unauthorized = false;
+    let mut authorized = Vec::new();
+    for line in text.lines().skip(1) {
+        let mut parts = line.split_whitespace();
+        let (Some(serial), Some(state)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        match state {
+            "device" => authorized.push(serial.to_string()),
+            "unauthorized" => unauthorized = true,
+            _ => {}
+        }
+    }
+    if let Some(serial) = authorized.into_iter().next() {
+        return Ok(serial);
+    }
+    if unauthorized {
+        return Err(
+            "phone is unauthorized for USB debugging: unlock it and accept the debugging prompt, then retry"
+                .into(),
+        );
+    }
+    Err(
+        "no Android device found by adb: connect the phone, enable USB debugging, then retry"
+            .into(),
+    )
+}
+
+fn run_forwarded(
+    port: u16,
+    events: &mpsc::Sender<LinkEvent>,
+    control: &mpsc::Receiver<Packet>,
+) -> Result<(), String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("cannot reach phone companion endpoint: {e}"))?;
     stream
@@ -63,9 +139,12 @@ fn run(
         .ok();
     // Minimal WebSocket client handshake. The phone's server is a small
     // RFC 6455 implementation; frames from the phone are unmasked binary.
+    let key_bytes = websocket_key_bytes();
+    let key = base64_encode(&key_bytes);
+    let expected_accept = websocket_accept(&key);
     let handshake = format!(
         "GET /companion HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n\
-         Connection: Upgrade\r\nSec-WebSocket-Key: Y2FtZXJhLWxpbms=\r\nSec-WebSocket-Version: 13\r\n\r\n"
+         Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     stream
         .write_all(handshake.as_bytes())
@@ -75,13 +154,29 @@ fn run(
     let mut fragmented = Vec::new();
     let mut fragment_open = false;
     let mut chunk = [0u8; 64 * 1024];
-    // Read the handshake response headers first.
+    // Read the handshake response headers first. The phone may take a
+    // moment to answer, so retry on read timeouts for up to 5 seconds and
+    // cap the header size.
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let read = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+        let read = match stream.read(&mut chunk) {
+            Ok(read) => read,
+            Err(e)
+                if (e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut)
+                    && Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("companion handshake failed: {e}")),
+        };
         if read == 0 {
             return Err("phone closed the companion connection".into());
         }
         buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > 16 * 1024 && find(&buffer, b"\r\n\r\n").is_none() {
+            return Err("companion handshake headers are too large".into());
+        }
         if let Some(pos) = find(&buffer, b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buffer[..pos]).into_owned();
             let status_line = head.lines().next().unwrap_or("");
@@ -101,7 +196,7 @@ fn run(
                 name.eq_ignore_ascii_case("sec-websocket-accept")
                     .then(|| value.trim())
             });
-            if accept != Some("jy+oRP+p5QVdRg86W6UziozPQVo=") {
+            if accept != Some(expected_accept.as_str()) {
                 return Err("companion returned an invalid WebSocket handshake accept key".into());
             }
             buffer.drain(..pos + 4);
@@ -224,6 +319,111 @@ fn run(
     }
 }
 
+/// 16 random bytes for Sec-WebSocket-Key (RFC 6455), from time/pid entropy.
+fn websocket_key_bytes() -> [u8; 16] {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut state = nanos ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    let mut bytes = [0u8; 16];
+    for byte in &mut bytes {
+        // xorshift64*
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        *byte = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+    }
+    bytes
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 0xF) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Sec-WebSocket-Accept = base64(sha1(key + RFC 6455 GUID)).
+fn websocket_accept(key: &str) -> String {
+    let mut data = key.as_bytes().to_vec();
+    data.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64_encode(&sha1(&data))
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.as_chunks::<64>().0.iter() {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, value) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    out
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -339,7 +539,7 @@ mod tests {
         let header = [0x82, 126, 0, 126];
         assert_eq!(decode_server_frame(&header), None);
         let mut complete = header.to_vec();
-        complete.extend(std::iter::repeat(7).take(126));
+        complete.extend(std::iter::repeat_n(7, 126));
         let parsed = decode_server_frame(&complete).unwrap();
         assert_eq!(parsed.0, 0x82);
         assert_eq!(parsed.1.len(), 126);
@@ -390,6 +590,29 @@ mod tests {
             decode_server_frame(&[0x00, 0x01, b'c']),
             Some((0x00, vec![b'c'], 3))
         );
+    }
+
+    #[test]
+    fn websocket_accept_matches_rfc6455_example() {
+        assert_eq!(
+            websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        assert_eq!(base64_encode(&[0u8; 16]).len(), 24);
+    }
+
+    #[test]
+    fn device_parsing_handles_unauthorized_and_multiple() {
+        assert_eq!(
+            parse_devices("List of devices attached\nabc123\tdevice\ndef456\tdevice\n").unwrap(),
+            "abc123"
+        );
+        assert!(
+            parse_devices("List of devices attached\nabc123\tunauthorized\n")
+                .unwrap_err()
+                .contains("unauthorized")
+        );
+        assert!(parse_devices("List of devices attached\n").is_err());
     }
 
     #[test]

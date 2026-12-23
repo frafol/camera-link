@@ -27,6 +27,8 @@ pub struct VideoFrame {
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    /// Row strides of the Y/U/V planes (may exceed the visible width).
+    pub strides: [u32; 3],
     pub pts_us: i64,
 }
 
@@ -49,7 +51,9 @@ impl FrameReceiver {
         })
     }
 
-    /// Reads until the next decoded frame is available.
+    /// Reads until the next decoded frame is available. `Ok(None)` means
+    /// "no data yet" (read timeout): the connection is still alive and the
+    /// caller should retry. EOF and protocol errors return `Err`.
     pub fn next_frame(&mut self) -> std::io::Result<Option<VideoFrame>> {
         let mut chunk = [0u8; 64 * 1024];
         loop {
@@ -65,9 +69,21 @@ impl FrameReceiver {
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    let read = self.stream.read(&mut chunk)?;
+                    let read = match self.stream.read(&mut chunk) {
+                        Ok(read) => read,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e),
+                    };
                     if read == 0 {
-                        return Ok(None);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "Camera Link desktop app closed the stream",
+                        ));
                     }
                     self.decoder.feed(&chunk[..read]);
                 }
@@ -87,12 +103,14 @@ impl FrameReceiver {
         annexb.extend_from_slice(data);
         let yuv = decoder.decode(&annexb).ok()??;
         let (width, height) = yuv.dimensions();
+        let strides = yuv.strides();
         Some(VideoFrame {
             width: width as u32,
             height: height as u32,
             y: yuv.y().to_vec(),
             u: yuv.u().to_vec(),
             v: yuv.v().to_vec(),
+            strides: [strides.0 as u32, strides.1 as u32, strides.2 as u32],
             pts_us,
         })
     }

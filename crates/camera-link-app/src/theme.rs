@@ -27,8 +27,10 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.inactive.fg_stroke.color = ON_SURFACE;
     visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x34, 0x34, 0x40);
     visuals.widgets.hovered.fg_stroke.color = ON_SURFACE;
-    visuals.widgets.active.bg_fill = PRIMARY;
-    visuals.widgets.active.fg_stroke.color = ON_PRIMARY;
+    // egui uses active.fg_stroke for .strong() text: it must stay readable
+    // on dark surfaces, so keep it ON_SURFACE and darken the active fill.
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0x3A, 0x4A, 0x66);
+    visuals.widgets.active.fg_stroke.color = ON_SURFACE;
     visuals.selection.bg_fill = PRIMARY;
     visuals.selection.stroke.color = ON_PRIMARY;
     for widget in [

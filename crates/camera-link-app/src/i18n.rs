@@ -22,14 +22,66 @@ pub struct I18n {
     pub downloading: bool,
 }
 
+fn config_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|dir| {
+            std::path::PathBuf::from(dir)
+                .join("CameraLink")
+                .join("config.json")
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| {
+            std::path::PathBuf::from(home)
+                .join("Library/Application Support/CameraLink/config.json")
+        })
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+            })
+            .map(|dir| dir.join("camera-link").join("config.json"))
+    }
+}
+
+fn saved_language() -> Option<String> {
+    let text = std::fs::read_to_string(config_path()?).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let code = value["language"].as_str()?;
+    LANGUAGES
+        .iter()
+        .any(|(known, _)| *known == code)
+        .then(|| code.to_string())
+}
+
+fn save_language(code: &str) {
+    if let Some(path) = config_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, format!("{{\"language\":\"{code}\"}}"));
+    }
+}
+
 impl I18n {
     pub fn new() -> Self {
-        Self {
+        let mut i18n = Self {
             code: "en".into(),
             strings: HashMap::new(),
             rx: None,
             downloading: false,
+        };
+        if let Some(code) = saved_language() {
+            if code != "en" {
+                i18n.select_inner(&code, false);
+            }
         }
+        i18n
     }
 
     pub fn t<'a>(&'a self, key: &'a str) -> &'a str {
@@ -37,8 +89,15 @@ impl I18n {
     }
 
     pub fn select(&mut self, code: &str) {
+        self.select_inner(code, true);
+    }
+
+    fn select_inner(&mut self, code: &str, save: bool) {
         if code == self.code {
             return;
+        }
+        if save {
+            save_language(code);
         }
         self.code = code.to_string();
         self.strings.clear();
@@ -81,12 +140,19 @@ impl I18n {
 
     pub fn poll(&mut self) {
         if let Some(rx) = &self.rx {
-            if let Ok(result) = rx.try_recv() {
-                self.downloading = false;
-                self.rx = None;
-                if let Ok(map) = result {
-                    self.strings = map;
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.downloading = false;
+                    self.rx = None;
+                    if let Ok(map) = result {
+                        self.strings = map;
+                    }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.downloading = false;
+                    self.rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
