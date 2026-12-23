@@ -490,11 +490,13 @@ fn run(
 
     let mut decoder = MessageDecoder::new();
     RX_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
-    let mut buffer = vec![0u8; 64 * 1024];
+    // Same size as the chunks the Android accessory driver sends.
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut read_failures = 0u32;
     // Reconnecting while the phone is already transmitting can start reading
     // in the middle of a message: skip until a read begins on a header.
     let mut synced = false;
-    let sync_deadline = Instant::now() + Duration::from_secs(10);
+    let mut sync_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         loop {
             match control.try_recv() {
@@ -523,8 +525,11 @@ fn run(
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        match handle.read_bulk(endpoints.read, &mut buffer, Duration::from_millis(250)) {
+        // A longer timeout means fewer cancelled transfers while the phone is
+        // idle, which some Windows USB drivers report as errors.
+        match handle.read_bulk(endpoints.read, &mut buffer, Duration::from_secs(1)) {
             Ok(read) if read > 0 => {
+                read_failures = 0;
                 if RX_BYTES.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed) == 0 {
                     crate::log(&format!(
                         "first USB read: {read} bytes, starts {:02x?}",
@@ -566,9 +571,25 @@ fn run(
             Ok(_) => {}
             Err(rusb::Error::Timeout) => {}
             Err(error) => {
-                crate::log(&format!("USB read failed: {error}"));
-                let _ = events.send(LinkEvent::Disconnected(format!("USB read failed: {error}")));
-                return Ok(());
+                read_failures += 1;
+                crate::log(&format!("USB read error {read_failures}: {error}"));
+                if error == rusb::Error::NoDevice || read_failures >= 20 {
+                    let _ =
+                        events.send(LinkEvent::Disconnected(format!("USB read failed: {error}")));
+                    return Ok(());
+                }
+                // A single failed transfer is recoverable: clear the pipe,
+                // then resynchronise, since bytes may have been lost.
+                let _ = handle.clear_halt(endpoints.read);
+                std::thread::sleep(Duration::from_millis(200));
+                decoder = MessageDecoder::new();
+                synced = false;
+                sync_deadline = Instant::now() + Duration::from_secs(10);
+                let _ = handle.write_bulk(
+                    endpoints.write,
+                    &encode_message(&Packet::RequestKeyframe),
+                    Duration::from_millis(500),
+                );
             }
         }
     }
