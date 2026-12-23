@@ -103,6 +103,7 @@ struct App {
 impl App {
     fn new() -> Self {
         let (obs_republisher, obs_keyframe_requested, obs_bind_error) = spawn_obs_republisher();
+        let i18n = i18n::I18n::new();
         Self {
             section: Section::Devices,
             phase: Phase::Idle,
@@ -110,7 +111,9 @@ impl App {
             session: None,
             transport: None,
             device_name: String::new(),
-            status: "Connect your phone with a USB cable, then scan.".into(),
+            status: i18n
+                .t("Connect your phone with a USB cable, then scan.")
+                .into(),
             error: None,
             decoder: None,
             sps_pps: Vec::new(),
@@ -131,7 +134,7 @@ impl App {
             obs_keyframe_requested,
             obs_bind_error,
             update_error: None,
-            i18n: i18n::I18n::new(),
+            i18n,
             obs_status: None,
             obs_rx: None,
             adb_rx: None,
@@ -155,7 +158,7 @@ impl App {
         }
         self.phase = Phase::Scanning;
         self.error = None;
-        self.status = "Scanning USB devices…".into();
+        self.status = self.i18n.t("Scanning USB devices...").into();
         let (tx, rx) = std::sync::mpsc::channel();
         self.scan_rx = Some(rx);
         std::thread::spawn(move || {
@@ -172,7 +175,10 @@ impl App {
         }
         self.error = None;
         self.phase = Phase::Connecting;
-        self.status = format!("Connecting to {} over USB…", candidate.name);
+        self.status =
+            self.i18n
+                .t("Connecting to {} over USB...")
+                .replacen("{}", &candidate.name, 1);
         let (tx, rx) = std::sync::mpsc::channel();
         self.connect_rx = Some(rx);
         std::thread::spawn(move || {
@@ -189,7 +195,7 @@ impl App {
         }
         self.error = None;
         self.phase = Phase::Connecting;
-        self.status = "Connecting through ADB fallback…".into();
+        self.status = self.i18n.t("Connecting through ADB fallback...").into();
         let (tx, rx) = std::sync::mpsc::channel();
         self.connect_rx = Some(rx);
         std::thread::spawn(move || {
@@ -205,24 +211,28 @@ impl App {
                     self.candidates = candidates;
                     self.phase = Phase::Idle;
                     self.status = if self.candidates.is_empty() {
-                        "No phone found. Check that the cable supports data and unlock the phone."
+                        self.i18n
+                            .t("No phone found. Check that the cable supports data and unlock the phone.")
                             .into()
                     } else {
-                        format!(
-                            "Found {} USB device(s). Select your phone to connect.",
-                            self.candidates.len()
-                        )
+                        self.i18n
+                            .t("Found {} USB device(s). Select your phone to connect.")
+                            .replacen("{}", &self.candidates.len().to_string(), 1)
                     };
                 }
                 Ok(Err(error)) => {
                     self.scan_rx = None;
                     self.phase = Phase::Idle;
-                    self.error = Some(format!("USB scan failed: {error}"));
+                    self.error = Some(self.i18n.t("USB scan failed: {}").replacen(
+                        "{}",
+                        &error.to_string(),
+                        1,
+                    ));
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.scan_rx = None;
                     self.phase = Phase::Idle;
-                    self.error = Some("USB scan stopped unexpectedly.".into());
+                    self.error = Some(self.i18n.t("USB scan stopped unexpectedly.").into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -237,14 +247,19 @@ impl App {
                     self.connect_rx = None;
                     self.phase = Phase::Idle;
                     self.error = Some(error);
-                    self.status =
-                        "Connection failed. Check the phone prompt and USB cable, then retry."
-                            .into();
+                    self.status = self
+                        .i18n
+                        .t("Connection failed. Check the phone prompt and USB cable, then retry.")
+                        .into();
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.connect_rx = None;
                     self.phase = Phase::Idle;
-                    self.error = Some("Connection attempt stopped unexpectedly.".into());
+                    self.error = Some(
+                        self.i18n
+                            .t("Connection attempt stopped unexpectedly.")
+                            .into(),
+                    );
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -252,7 +267,7 @@ impl App {
     }
 
     fn disconnect(&mut self) {
-        self.reset_session("Disconnected.".into(), None);
+        self.reset_session(self.i18n.t("Disconnected.").into(), None);
     }
 
     /// Single teardown path for user disconnect, transport drop, errors and
@@ -308,8 +323,10 @@ impl App {
                     self.device_name = device_name;
                     self.phase = Phase::Streaming;
                     self.section = Section::Preview;
-                    self.status =
-                        "Connected. Start LIVE on the phone if the picture is black.".into();
+                    self.status = self
+                        .i18n
+                        .t("Connected. Start LIVE on the phone if the picture is black.")
+                        .into();
                     if let Some(session) = &self.session {
                         let _ = session.control.send(Packet::RequestKeyframe);
                     }
@@ -323,7 +340,8 @@ impl App {
                 }
                 LinkEvent::Error(error) => {
                     self.reset_session(
-                        "Connection failed. Check the phone prompt and USB cable, then retry."
+                        self.i18n
+                            .t("Connection failed. Check the phone prompt and USB cable, then retry.")
                             .into(),
                         Some(error),
                     );
@@ -332,7 +350,7 @@ impl App {
             }
         }
         if channel_closed && self.session.is_some() {
-            self.reset_session("Connection closed.".into(), None);
+            self.reset_session(self.i18n.t("Connection closed.").into(), None);
         }
         // A late OBS client asked for a fresh keyframe.
         if self
@@ -459,12 +477,18 @@ impl App {
                 Ok(Err(error)) => {
                     // Separate field: an update failure must not overwrite
                     // the main USB status/error.
-                    self.update_error = Some(format!("Could not check for updates: {error}"));
+                    self.update_error =
+                        Some(self.i18n.t("Could not check for updates: {}").replacen(
+                            "{}",
+                            &error.to_string(),
+                            1,
+                        ));
                     self.update_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.update_rx = None;
-                    self.update_error = Some("Update check stopped unexpectedly.".into());
+                    self.update_error =
+                        Some(self.i18n.t("Update check stopped unexpectedly.").into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -472,8 +496,10 @@ impl App {
         if let Some(rx) = &self.update_download_rx {
             match rx.try_recv() {
                 Ok(Ok(path)) => {
-                    self.status =
-                        format!("Update downloaded and SHA-256 verified: {}", path.display());
+                    self.status = self
+                        .i18n
+                        .t("Update downloaded and SHA-256 verified: {}")
+                        .replacen("{}", &path.display().to_string(), 1);
                     self.verified_installer = Some(path);
                     self.update_download_rx = None;
                 }
@@ -483,7 +509,8 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.update_download_rx = None;
-                    self.update_error = Some("Update download stopped unexpectedly.".into());
+                    self.update_error =
+                        Some(self.i18n.t("Update download stopped unexpectedly.").into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -496,7 +523,10 @@ impl App {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_download_rx = Some(rx);
-        self.status = "Downloading update and verifying its SHA-256…".into();
+        self.status = self
+            .i18n
+            .t("Downloading update and verifying its SHA-256...")
+            .into();
         std::thread::spawn(move || {
             let _ = tx.send(update::download_and_verify(&update));
         });
@@ -553,11 +583,13 @@ impl eframe::App for App {
         }
         if self.video_window_open {
             let texture = self.texture.clone();
+            let video_title = self.i18n.t("Camera Link - video").to_string();
+            let waiting = self.i18n.t("Waiting for video...").to_string();
             let mut open = true;
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("camera-link-video"),
                 egui::ViewportBuilder::default()
-                    .with_title("Camera Link — video")
+                    .with_title(video_title)
                     .with_inner_size([960.0, 540.0]),
                 |ctx, _class| {
                     if ctx.input(|i| i.viewport().close_requested()) {
@@ -570,7 +602,7 @@ impl eframe::App for App {
                                 draw_video(ui, texture);
                             } else {
                                 ui.centered_and_justified(|ui| {
-                                    ui.label("Waiting for video…");
+                                    ui.label(&waiting);
                                 });
                             }
                         });
@@ -627,7 +659,7 @@ impl App {
                 let (dot_color, pill_bg, status_label) = if streaming {
                     (theme::SUCCESS, theme::SUCCESS_CONTAINER, "Live")
                 } else if busy {
-                    (theme::WARNING, theme::SURFACE_CONTAINER_HIGH, "Working…")
+                    (theme::WARNING, theme::SURFACE_CONTAINER_HIGH, "Working...")
                 } else {
                     (
                         theme::OUTLINE,
@@ -730,25 +762,31 @@ impl App {
             Section::Obs => {
                 theme::card(ui, |ui| {
                     ui.label(
-                        egui::RichText::new("Camera Link in OBS")
+                        egui::RichText::new(self.i18n.t("Camera Link in OBS"))
                             .strong()
                             .size(18.0),
                     );
                     ui.add_space(6.0);
-                    ui.label("1. Download and install the plugin with the button below.");
-                    ui.label("2. Keep Camera Link open and connected to the phone.");
-                    ui.label("3. In OBS: Sources → + → Camera Link.");
+                    ui.label(
+                        self.i18n
+                            .t("1. Download and install the plugin with the button below."),
+                    );
+                    ui.label(
+                        self.i18n
+                            .t("2. Keep Camera Link open and connected to the phone."),
+                    );
+                    ui.label(self.i18n.t("3. In OBS: Sources -> + -> Camera Link."));
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(self.i18n.t(
                             "The desktop app owns the USB connection and passes frames to the plugin over a local socket: app and OBS never fight over the phone.",
-                        )
+                        ))
                         .color(theme::ON_SURFACE_VARIANT),
                     );
                     ui.add_space(10.0);
                     if self.obs_rx.is_some() {
                         ui.spinner();
-                        ui.label("Downloading OBS plugin…");
+                        ui.label(self.i18n.t("Downloading OBS plugin..."));
                     } else if theme::filled_button(ui, self.i18n.t("Download & install OBS plugin"))
                         .clicked()
                     {
@@ -756,14 +794,16 @@ impl App {
                     }
                     if let Some(status) = &self.obs_status {
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(status).size(15.0));
+                        ui.label(egui::RichText::new(self.i18n.t(status)).size(15.0));
                     }
                     if let Ok(bind_error) = self.obs_bind_error.lock() {
                         if let Some(error) = &*bind_error {
                             ui.add_space(6.0);
                             ui.colored_label(
                                 theme::ERROR,
-                                format!("OBS socket 127.0.0.1:8766 unavailable (another Camera Link instance?): {error}"),
+                                self.i18n
+                                    .t("OBS socket 127.0.0.1:8766 unavailable (another Camera Link instance?): {}")
+                                    .replacen("{}", error, 1),
                             );
                         }
                     }
@@ -783,17 +823,23 @@ impl App {
                         self.i18n.t("Installed version"),
                         env!("CARGO_PKG_VERSION")
                     ));
-                    ui.label(egui::RichText::new(
+                    ui.label(egui::RichText::new(self.i18n.t(
                         "Camera Link checks GitHub Releases in the background. Downloads are verified against SHA-256 before the installer can be opened."
-                    ).color(theme::ON_SURFACE_VARIANT));
+                    )).color(theme::ON_SURFACE_VARIANT));
                     ui.add_space(12.0);
                     let update_info = self.update.clone();
                     match update_info.as_ref() {
                         Some(update) => {
                             ui.label(
-                                egui::RichText::new(format!("Version {} is available", update.tag))
-                                    .strong()
-                                    .size(18.0),
+                                egui::RichText::new(
+                                    self.i18n.t("Version {} is available").replacen(
+                                        "{}",
+                                        &update.tag,
+                                        1,
+                                    ),
+                                )
+                                .strong()
+                                .size(18.0),
                             );
                             if !update.notes.is_empty() {
                                 ui.label(&update.notes);
@@ -802,46 +848,62 @@ impl App {
                                 if self.update_download_rx.is_some() {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
-                                        ui.label("Downloading and verifying…");
+                                        ui.label(self.i18n.t("Downloading and verifying..."));
                                     });
                                 } else if let Some(path) = &self.verified_installer {
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "Verified installer: {}",
-                                            path.display()
-                                        ))
+                                        egui::RichText::new(
+                                            self.i18n.t("Verified installer: {}").replacen(
+                                                "{}",
+                                                &path.display().to_string(),
+                                                1,
+                                            ),
+                                        )
                                         .size(15.0),
                                     );
-                                    if theme::filled_button(ui, "Open verified installer").clicked()
+                                    if theme::filled_button(
+                                        ui,
+                                        self.i18n.t("Open verified installer"),
+                                    )
+                                    .clicked()
                                     {
                                         if let Err(error) = open_url(&path.to_string_lossy()) {
-                                            self.error =
-                                                Some(format!("Could not open installer: {error}"));
+                                            self.error = Some(
+                                                self.i18n
+                                                    .t("Could not open installer: {}")
+                                                    .replacen("{}", &error.to_string(), 1),
+                                            );
                                         }
                                     }
-                                } else if theme::filled_button(ui, "Download & verify SHA-256")
-                                    .clicked()
+                                } else if theme::filled_button(
+                                    ui,
+                                    self.i18n.t("Download & verify SHA-256"),
+                                )
+                                .clicked()
                                 {
                                     self.download_update();
                                 }
                             } else {
-                                ui.label("This release has no installer for your platform.");
+                                ui.label(
+                                    self.i18n
+                                        .t("This release has no installer for your platform."),
+                                );
                             }
-                            if ui.button("Release notes on GitHub").clicked() {
+                            if ui.button(self.i18n.t("Release notes on GitHub")).clicked() {
                                 let _ = open_url(&update.url);
                             }
                         }
                         None if self.update_rx.is_some() => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label("Checking for updates…");
+                                ui.label(self.i18n.t("Checking for updates..."));
                             });
                         }
                         None => {
                             if self.update_error.is_none() {
-                                ui.label("No update available right now.");
+                                ui.label(self.i18n.t("No update available right now."));
                             }
-                            if ui.button("Open latest release").clicked() {
+                            if ui.button(self.i18n.t("Open latest release")).clicked() {
                                 let _ = open_url(
                                     "https://github.com/frafol/camera-link/releases/latest",
                                 );
@@ -849,7 +911,7 @@ impl App {
                         }
                     }
                     if let Some(error) = &self.update_error {
-                        ui.colored_label(theme::ERROR, error);
+                        ui.colored_label(theme::ERROR, self.i18n.t(error));
                     }
                 });
                 return;
@@ -862,9 +924,9 @@ impl App {
                             .size(20.0),
                     );
                     ui.add_space(6.0);
-                    ui.label("No live video yet. Connect your phone, open Camera → LIVE → USB (Camera Link), then start transmission.");
+                    ui.label(self.i18n.t("No live video yet. Connect your phone, open Camera -> LIVE -> USB (Camera Link), then start transmission."));
                     ui.add_space(8.0);
-                    if theme::filled_button(ui, "Go to devices").clicked() {
+                    if theme::filled_button(ui, self.i18n.t("Go to devices")).clicked() {
                         self.section = Section::Devices;
                     }
                 });
@@ -879,7 +941,7 @@ impl App {
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Language").size(16.5));
+                        ui.label(egui::RichText::new(self.i18n.t("Language")).size(16.5));
                         let current = i18n::LANGUAGES
                             .iter()
                             .find(|(code, _)| *code == self.i18n.code)
@@ -907,9 +969,9 @@ impl App {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(self.i18n.t(
                             "English is built in. Other languages are downloaded from the Camera Link repository and cached.",
-                        )
+                        ))
                         .color(theme::ON_SURFACE_VARIANT)
                         .size(15.0),
                     );
@@ -998,11 +1060,11 @@ impl App {
         painter.text(
             egui::pos2(hero.left() + 151.0, hero.center().y + 20.0),
             egui::Align2::LEFT_CENTER,
-            if narrow {
+            self.i18n.t(if narrow {
                 "USB live view"
             } else {
-                "USB live view · plug & play · no tethering"
-            },
+                "USB live view | plug & play | no tethering"
+            }),
             egui::FontId::proportional(15.5),
             theme::ON_SURFACE_VARIANT,
         );
@@ -1041,7 +1103,7 @@ impl App {
                     };
                     ui.painter()
                         .circle_filled(rect.center(), 4.5 + pulse * 1.8, dot_color);
-                    ui.label(egui::RichText::new(&self.status).size(15.5));
+                    ui.label(egui::RichText::new(self.i18n.t(&self.status)).size(15.5));
                 });
                 if self.phase == Phase::Scanning
                     || self.phase == Phase::Connecting
@@ -1081,7 +1143,7 @@ impl App {
                                 .strong()
                                 .size(18.0),
                         );
-                        ui.colored_label(theme::ERROR, error);
+                        ui.colored_label(theme::ERROR, self.i18n.t(error));
                     });
                 });
         }
@@ -1090,41 +1152,47 @@ impl App {
         if self.phase == Phase::Streaming && self.section == Section::Preview {
             if let Some(texture) = &self.texture {
                 let available = ui.available_size();
-                let size = texture.size_vec2();
                 let max_height = (available.y - 110.0).max(120.0);
-                let scale = (available.x / size.x).min(max_height / size.y).max(0.01);
                 egui::Frame::new()
                     .fill(egui::Color32::BLACK)
                     .corner_radius(egui::CornerRadius::same(18))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.image((texture.id(), size * scale));
-                        });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(available.x - 16.0, max_height),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| draw_video(ui, texture),
+                        );
                     });
             } else {
                 theme::card(ui, |ui| {
-                    ui.label("Connected — waiting for the first frame. On the phone, open LIVE and start USB transmission.");
+                    ui.label(self.i18n.t("Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission."));
                 });
             }
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "{} · {} · {}×{} · target {} FPS · decoded {:.0} FPS · {} frames",
-                    self.device_name,
-                    self.transport.map(TransportKind::label).unwrap_or("USB"),
-                    self.frame_size.0,
-                    self.frame_size.1,
-                    self.stream_fps,
-                    self.measured_fps,
-                    self.frames_decoded
-                ));
-                if ui.button("Fullscreen").clicked() {
+                ui.label(
+                    self.i18n
+                        .t("{} | {} | {}x{} | target {} FPS | decoded {:.0} FPS | {} frames")
+                        .replacen("{}", &self.device_name, 1)
+                        .replacen(
+                            "{}",
+                            self.i18n
+                                .t(self.transport.map(TransportKind::label).unwrap_or("USB")),
+                            1,
+                        )
+                        .replacen("{}", &self.frame_size.0.to_string(), 1)
+                        .replacen("{}", &self.frame_size.1.to_string(), 1)
+                        .replacen("{}", &self.stream_fps.to_string(), 1)
+                        .replacen("{:.0}", &format!("{:.0}", self.measured_fps), 1)
+                        .replacen("{}", &self.frames_decoded.to_string(), 1),
+                );
+                if ui.button(self.i18n.t("Fullscreen")).clicked() {
                     self.preview_fullscreen = true;
                 }
-                if ui.button("Open video window").clicked() {
+                if ui.button(self.i18n.t("Open video window")).clicked() {
                     self.video_window_open = true;
                 }
-                if ui.button("Disconnect").clicked() {
+                if ui.button(self.i18n.t("Disconnect")).clicked() {
                     self.disconnect();
                 }
             });
@@ -1133,31 +1201,45 @@ impl App {
         if self.phase == Phase::Streaming {
             theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("●")
-                            .color(egui::Color32::from_rgb(0x80, 0xE6, 0xA2))
-                            .size(18.0),
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot.center(),
+                        6.0,
+                        egui::Color32::from_rgb(0x80, 0xE6, 0xA2),
                     );
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("{} is connected", self.device_name))
-                                .strong(),
+                            egui::RichText::new(self.i18n.t("{} is connected").replacen(
+                                "{}",
+                                &self.device_name,
+                                1,
+                            ))
+                            .strong(),
                         );
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {}×{} · {:.0} FPS",
-                                self.transport.map(TransportKind::label).unwrap_or("USB"),
-                                self.frame_size.0,
-                                self.frame_size.1,
-                                self.measured_fps
-                            ))
+                            egui::RichText::new(
+                                self.i18n
+                                    .t("{} | {}x{} | {:.0} FPS")
+                                    .replacen(
+                                        "{}",
+                                        self.i18n.t(self
+                                            .transport
+                                            .map(TransportKind::label)
+                                            .unwrap_or("USB")),
+                                        1,
+                                    )
+                                    .replacen("{}", &self.frame_size.0.to_string(), 1)
+                                    .replacen("{}", &self.frame_size.1.to_string(), 1)
+                                    .replacen("{:.0}", &format!("{:.0}", self.measured_fps), 1),
+                            )
                             .color(theme::ON_SURFACE_VARIANT),
                         );
                     });
-                    if theme::filled_button(ui, "Open preview").clicked() {
+                    if theme::filled_button(ui, self.i18n.t("Open preview")).clicked() {
                         self.section = Section::Preview;
                     }
-                    if ui.button("Disconnect").clicked() {
+                    if ui.button(self.i18n.t("Disconnect")).clicked() {
                         self.disconnect();
                     }
                 });
@@ -1165,11 +1247,14 @@ impl App {
             if self.section == Section::Devices {
                 ui.add_space(12.0);
                 ui.label(
-                    egui::RichText::new("Your camera is ready.")
+                    egui::RichText::new(self.i18n.t("Your camera is ready."))
                         .strong()
                         .size(20.0),
                 );
-                ui.label("The live view is available in Preview or as a source in OBS.");
+                ui.label(
+                    self.i18n
+                        .t("The live view is available in Preview or as a source in OBS."),
+                );
             }
             return;
         }
@@ -1229,7 +1314,7 @@ impl App {
 
         ui.horizontal_wrapped(|ui| {
             let scan_label = if self.phase == Phase::Scanning {
-                "Scanning…"
+                "Scanning..."
             } else {
                 "Scan for phone"
             };
@@ -1273,13 +1358,14 @@ impl App {
             {
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.adb_rx = Some(rx);
-                self.status = "Checking Android platform-tools…".into();
+                let i18n = self.i18n.snapshot();
+                self.status = self.i18n.t("Checking Android platform-tools...").into();
                 self.error = None;
                 std::thread::spawn(move || {
                     let result = if adb::adb_available() {
                         Ok(adb::adb_program().into())
                     } else {
-                        download_platform_tools()
+                        download_platform_tools(&i18n)
                     };
                     let _ = tx.send(result);
                 });
@@ -1290,12 +1376,20 @@ impl App {
         if self.candidates.is_empty() && self.phase != Phase::Scanning {
             theme::card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    theme::badge(ui, "USB", theme::PRIMARY_CONTAINER, theme::PRIMARY);
+                    theme::badge(
+                        ui,
+                        self.i18n.t("USB"),
+                        theme::PRIMARY_CONTAINER,
+                        theme::PRIMARY,
+                    );
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("No phone detected yet").strong());
+                        ui.label(
+                            egui::RichText::new(self.i18n.t("No phone detected yet")).strong(),
+                        );
                         ui.label(
                             egui::RichText::new(
-                                "Unlock the phone, use a USB data cable, then scan again.",
+                                self.i18n
+                                    .t("Unlock the phone, use a USB data cable, then scan again."),
                             )
                             .color(theme::ON_SURFACE_VARIANT),
                         );
@@ -1307,7 +1401,12 @@ impl App {
         for candidate in candidates {
             theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    theme::badge(ui, "USB", theme::PRIMARY_CONTAINER, theme::PRIMARY);
+                    theme::badge(
+                        ui,
+                        self.i18n.t("USB"),
+                        theme::PRIMARY_CONTAINER,
+                        theme::PRIMARY,
+                    );
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(&candidate.name).strong().size(16.5));
                         ui.horizontal(|ui| {
@@ -1322,25 +1421,30 @@ impl App {
                             if candidate.already_accessory {
                                 theme::badge(
                                     ui,
-                                    "Accessory mode",
+                                    self.i18n.t("Accessory mode"),
                                     theme::SUCCESS_CONTAINER,
                                     theme::SUCCESS,
                                 );
                             } else if candidate.needs_driver_setup && cfg!(target_os = "windows") {
                                 theme::badge(
                                     ui,
-                                    "Auto-driver on connect",
+                                    self.i18n.t("Auto-driver on connect"),
                                     theme::SURFACE_CONTAINER_HIGH,
                                     theme::WARNING,
                                 );
                             } else {
-                                theme::badge(ui, "Ready", theme::SUCCESS_CONTAINER, theme::SUCCESS);
+                                theme::badge(
+                                    ui,
+                                    self.i18n.t("Ready"),
+                                    theme::SUCCESS_CONTAINER,
+                                    theme::SUCCESS,
+                                );
                             }
                         });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let connect_label = if self.driver_waiting {
-                            "Installing driver…"
+                            "Installing driver..."
                         } else {
                             "Connect"
                         };
@@ -1374,10 +1478,11 @@ impl App {
         }
         ui.add_space(12.0);
         ui.label(
-            egui::RichText::new(format!(
-                "Camera Link {} · updates are verified with SHA-256",
-                env!("CARGO_PKG_VERSION")
-            ))
+            egui::RichText::new(
+                self.i18n
+                    .t("Camera Link {} | updates are verified with SHA-256")
+                    .replacen("{}", env!("CARGO_PKG_VERSION"), 1),
+            )
             .color(theme::ON_SURFACE_VARIANT)
             .small(),
         );
@@ -1513,7 +1618,7 @@ fn usbdk_verified(bytes: &[u8]) -> bool {
     format!("{:x}", sha2::Sha256::digest(bytes)) == USBDK_MSI_SHA256
 }
 
-fn download_and_install_usbdk() -> Result<(), String> {
+fn download_and_install_usbdk(i18n: &i18n::I18n) -> Result<(), String> {
     let path = std::env::temp_dir().join("UsbDk_1.0.22_x64.msi");
     let cached_ok = std::fs::read(&path)
         .map(|b| usbdk_verified(&b))
@@ -1524,16 +1629,21 @@ fn download_and_install_usbdk() -> Result<(), String> {
             .set("User-Agent", "Camera-Link-DriverSetup")
             .timeout(Duration::from_secs(60))
             .call()
-            .map_err(|error| format!("UsbDk driver download failed: {error}"))?
+            .map_err(|error| {
+                i18n.t("UsbDk driver download failed: {}")
+                    .replacen("{}", &error.to_string(), 1)
+            })?
             .into_reader()
             .take(64 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
         if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
-            return Err("UsbDk installer size is invalid".into());
+            return Err(i18n.t("UsbDk installer size is invalid").into());
         }
         if !usbdk_verified(&bytes) {
-            return Err("UsbDk SHA-256 mismatch against the pinned digest; discarded".into());
+            return Err(i18n
+                .t("UsbDk SHA-256 mismatch against the pinned digest; discarded")
+                .into());
         }
         let temporary = path.with_extension("msi.download");
         std::fs::write(&temporary, &bytes).map_err(|error| error.to_string())?;
@@ -1552,20 +1662,23 @@ fn download_and_install_usbdk() -> Result<(), String> {
             .args(["-NoProfile", "-Command", &script])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output()
-            .map_err(|e| format!("Could not start silent driver installer: {e}"))?;
+            .map_err(|e| {
+                i18n.t("Could not start silent driver installer: {}")
+                    .replacen("{}", &e.to_string(), 1)
+            })?;
         let code = output.status.code().unwrap_or(-1);
         if code == 0 {
             Ok(())
         } else if code == 3010 || code == 1641 {
             // ERROR_SUCCESS_REBOOT_REQUIRED (3010) / ERROR_SUCCESS_REBOOT_INITIATED (1641)
-            Err("UsbDk driver installed successfully. Restart your computer once to complete setup, then connect your phone (or use ADB fallback in the meantime).".into())
+            Err(i18n.t("UsbDk driver installed successfully. Restart your computer once to complete setup, then connect your phone (or use ADB fallback in the meantime).").into())
         } else {
-            Err("Administrator prompt was cancelled or UsbDk installation failed. Click Connect to retry.".into())
+            Err(i18n.t("Administrator prompt was cancelled or UsbDk installation failed. Click Connect to retry.").into())
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("Driver setup is only needed on Windows.".into())
+        Err(i18n.t("Driver setup is only needed on Windows.").into())
     }
 }
 
@@ -1577,13 +1690,15 @@ impl App {
             self.driver_waiting = true;
             self.driver_waiting_since = Some(Instant::now());
             self.error = None;
-            self.status =
-                "Downloading & installing USB driver (UsbDk) silently… Approve the Windows prompt if asked."
-                    .into();
+            self.status = self
+                .i18n
+                .t("Downloading & installing USB driver (UsbDk) silently... Approve the Windows prompt if asked.")
+                .into();
             let (tx, rx) = std::sync::mpsc::channel();
             self.driver_rx = Some(rx);
+            let i18n = self.i18n.snapshot();
             std::thread::spawn(move || {
-                let _ = tx.send(download_and_install_usbdk());
+                let _ = tx.send(download_and_install_usbdk(&i18n));
             });
         }
         #[cfg(not(target_os = "windows"))]
@@ -1596,8 +1711,9 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.obs_rx = Some(rx);
         self.obs_status = None;
+        let i18n = self.i18n.snapshot();
         std::thread::spawn(move || {
-            let _ = tx.send(download_and_install_obs_plugin());
+            let _ = tx.send(download_and_install_obs_plugin(&i18n));
         });
     }
 
@@ -1608,12 +1724,19 @@ impl App {
                     self.obs_rx = None;
                     self.obs_status = Some(match result {
                         Ok(message) => message,
-                        Err(e) => format!("OBS plugin install failed: {e}"),
+                        Err(e) => self
+                            .i18n
+                            .t("OBS plugin install failed: {}")
+                            .replacen("{}", &e, 1),
                     });
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.obs_rx = None;
-                    self.obs_status = Some("OBS plugin install stopped unexpectedly.".into());
+                    self.obs_status = Some(
+                        self.i18n
+                            .t("OBS plugin install stopped unexpectedly.")
+                            .into(),
+                    );
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -1666,7 +1789,7 @@ fn obs_plugin_dir() -> Option<std::path::PathBuf> {
     }
 }
 
-fn download_and_install_obs_plugin() -> Result<String, String> {
+fn download_and_install_obs_plugin(i18n: &i18n::I18n) -> Result<String, String> {
     let asset = obs_plugin_asset();
     let release: serde_json::Value =
         ureq::get("https://api.github.com/repos/frafol/camera-link/releases/latest")
@@ -1676,7 +1799,9 @@ fn download_and_install_obs_plugin() -> Result<String, String> {
             .map_err(|e| e.to_string())?
             .into_json()
             .map_err(|e| e.to_string())?;
-    let assets = release["assets"].as_array().ok_or("no release assets")?;
+    let assets = release["assets"]
+        .as_array()
+        .ok_or_else(|| i18n.t("No release assets").to_string())?;
     let find = |name: &str| {
         assets
             .iter()
@@ -1685,9 +1810,11 @@ fn download_and_install_obs_plugin() -> Result<String, String> {
             .map(str::to_string)
     };
     let plugin_url = find(asset).ok_or_else(|| {
-        format!("{asset} is not in the latest release yet; update Camera Link first")
+        i18n.t("{} is not in the latest release yet; update Camera Link first")
+            .replacen("{}", asset, 1)
     })?;
-    let sums_url = find("SHA256SUMS.txt").ok_or("SHA256SUMS.txt missing from release")?;
+    let sums_url = find("SHA256SUMS.txt")
+        .ok_or_else(|| i18n.t("SHA256SUMS.txt missing from release").to_string())?;
     let sums = ureq::get(&sums_url)
         .timeout(std::time::Duration::from_secs(20))
         .call()
@@ -1702,7 +1829,10 @@ fn download_and_install_obs_plugin() -> Result<String, String> {
             let name = parts.next()?.trim_start_matches('*');
             (name == asset).then(|| hash.to_lowercase())
         })
-        .ok_or("plugin checksum not listed in SHA256SUMS.txt")?;
+        .ok_or_else(|| {
+            i18n.t("Plugin checksum not listed in SHA256SUMS.txt")
+                .to_string()
+        })?;
     let mut bytes = Vec::new();
     ureq::get(&plugin_url)
         .timeout(std::time::Duration::from_secs(60))
@@ -1714,22 +1844,24 @@ fn download_and_install_obs_plugin() -> Result<String, String> {
     use sha2::Digest;
     let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
     if actual != expected {
-        return Err("SHA-256 mismatch: downloaded plugin discarded".into());
+        return Err(i18n
+            .t("SHA-256 mismatch: downloaded plugin discarded")
+            .into());
     }
-    let dir = obs_plugin_dir().ok_or("could not locate the OBS plugin folder")?;
+    let dir = obs_plugin_dir()
+        .ok_or_else(|| i18n.t("Could not locate the OBS plugin folder").to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
     let target = dir.join("camera-link.dll");
     #[cfg(not(target_os = "windows"))]
     let target = dir.join(asset);
     std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
-    Ok(format!(
-        "OBS plugin installed and SHA-256 verified: {}. Restart OBS, then add Sources → + → Camera Link.",
-        target.display()
-    ))
+    Ok(i18n
+        .t("OBS plugin installed and SHA-256 verified: {}. Restart OBS, then add Sources -> + -> Camera Link.")
+        .replacen("{}", &target.display().to_string(), 1))
 }
 
-fn download_platform_tools() -> Result<std::path::PathBuf, String> {
+fn download_platform_tools(i18n: &i18n::I18n) -> Result<std::path::PathBuf, String> {
     let (url, exe) = if cfg!(target_os = "windows") {
         (
             "https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
@@ -1755,20 +1887,26 @@ fn download_platform_tools() -> Result<std::path::PathBuf, String> {
     ureq::get(url)
         .timeout(std::time::Duration::from_secs(120))
         .call()
-        .map_err(|e| format!("platform-tools download failed: {e}"))?
+        .map_err(|e| {
+            i18n.t("Platform-tools download failed: {}")
+                .replacen("{}", &e.to_string(), 1)
+        })?
         .into_reader()
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| format!("platform-tools archive invalid: {e}"))?;
-    archive
-        .extract(&dir)
-        .map_err(|e| format!("platform-tools extract failed: {e}"))?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| {
+        i18n.t("Platform-tools archive invalid: {}")
+            .replacen("{}", &e.to_string(), 1)
+    })?;
+    archive.extract(&dir).map_err(|e| {
+        i18n.t("Platform-tools extract failed: {}")
+            .replacen("{}", &e.to_string(), 1)
+    })?;
     if adb.exists() {
         Ok(adb)
     } else {
-        Err("adb not found after platform-tools download".into())
+        Err(i18n.t("ADB not found after platform-tools download").into())
     }
 }
 
@@ -1789,11 +1927,16 @@ impl App {
                     }
                     if let Some(mut candidate) = self.pending_connect.take() {
                         candidate.needs_driver_setup = false;
-                        self.status =
-                            format!("USB driver ready. Connecting to {}…", candidate.name);
+                        self.status = self
+                            .i18n
+                            .t("USB driver ready. Connecting to {}...")
+                            .replacen("{}", &candidate.name, 1);
                         self.connect_aoa(candidate);
                     } else {
-                        self.status = "USB driver ready. Click Connect to start.".into();
+                        self.status = self
+                            .i18n
+                            .t("USB driver ready. Click Connect to start.")
+                            .into();
                         self.scan();
                     }
                     return;
@@ -1811,7 +1954,7 @@ impl App {
                     self.driver_waiting_since = None;
                     self.driver_rx = None;
                     self.pending_connect = None;
-                    self.error = Some("Driver setup stopped unexpectedly.".into());
+                    self.error = Some(self.i18n.t("Driver setup stopped unexpectedly.").into());
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1825,8 +1968,11 @@ impl App {
             self.driver_waiting_since = None;
             self.driver_rx = None;
             self.pending_connect = None;
-            self.error =
-                Some("Driver setup timed out after 5 minutes. Click Connect to retry.".into());
+            self.error = Some(
+                self.i18n
+                    .t("Driver setup timed out after 5 minutes. Click Connect to retry.")
+                    .into(),
+            );
         }
     }
 
@@ -1838,8 +1984,9 @@ impl App {
                     match result {
                         Ok(adb_path) => {
                             std::env::set_var("CAMERA_LINK_ADB", &adb_path);
-                            self.status = "Platform-tools ready. Connecting through ADB… \
-                                           (USB debugging must be on, accept the prompt on the phone)"
+                            self.status = self
+                                .i18n
+                                .t("Platform-tools ready. Connecting through ADB... (USB debugging must be on, accept the prompt on the phone)")
                                 .into();
                             self.connect_adb();
                         }
@@ -1848,7 +1995,11 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.adb_rx = None;
-                    self.error = Some("ADB platform-tools setup stopped unexpectedly.".into());
+                    self.error = Some(
+                        self.i18n
+                            .t("ADB platform-tools setup stopped unexpectedly.")
+                            .into(),
+                    );
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -1858,13 +2009,24 @@ impl App {
 
 /// Draws the video texture filling the available space, preserving aspect.
 fn draw_video(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+    // Exact-aspect letterbox: centered_and_justified stretched the image to
+    // the layout rect, so a rotated (landscape) stream stayed squeezed into
+    // the portrait bounds. Paint into a centered rect with the texture's
+    // own aspect ratio instead; it follows rotation as soon as the decoded
+    // frame dimensions change.
     let available = ui.available_size();
     let size = texture.size_vec2();
-    if size.x <= 0.0 || size.y <= 0.0 {
+    if size.x <= 0.0 || size.y <= 0.0 || available.x <= 0.0 || available.y <= 0.0 {
         return;
     }
-    let scale = (available.x / size.x).min(available.y / size.y).max(0.01);
-    ui.centered_and_justified(|ui| {
-        ui.image((texture.id(), size * scale));
-    });
+    let scale = (available.x / size.x).min(available.y / size.y);
+    let draw_size = size * scale;
+    let (rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
+    let image_rect = egui::Rect::from_center_size(rect.center(), draw_size);
+    ui.painter().image(
+        texture.id(),
+        image_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
 }

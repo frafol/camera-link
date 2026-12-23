@@ -41,13 +41,21 @@ struct Asset {
 
 /// Installer suffixes the release workflow publishes, best first.
 fn platform_asset_suffixes() -> &'static [&'static str] {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        &["camera-link-windows-arm64-setup.exe"]
+    }
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
     {
         &["camera-link-windows-x64-setup.exe"]
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         &["camera-link-macos-arm64.dmg"]
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    {
+        &["camera-link-macos-x64.dmg"]
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {

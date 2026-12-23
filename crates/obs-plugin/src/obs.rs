@@ -151,6 +151,15 @@ unsafe extern "C" fn create(_settings: *mut c_void, source: *mut c_void) -> *mut
                         }
                         match receiver.next_frame() {
                             Ok(Some(frame)) => {
+                                // Rotation changes frame dimensions: clear
+                                // the async source first so OBS adopts the
+                                // new aspect ratio instead of stretching
+                                // into the old (e.g. 9:16) bounds.
+                                if width.load(Ordering::Relaxed) != frame.width
+                                    || height.load(Ordering::Relaxed) != frame.height
+                                {
+                                    obs_source_output_video(source, std::ptr::null());
+                                }
                                 width.store(frame.width, Ordering::Relaxed);
                                 height.store(frame.height, Ordering::Relaxed);
                                 let mut obs_frame = ObsSourceFrame {

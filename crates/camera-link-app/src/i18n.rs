@@ -88,6 +88,17 @@ impl I18n {
         self.strings.get(key).map(String::as_str).unwrap_or(key)
     }
 
+    /// Owned copy of the current strings (no download channel), so
+    /// background threads can translate their user-visible result messages.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            code: self.code.clone(),
+            strings: self.strings.clone(),
+            rx: None,
+            downloading: false,
+        }
+    }
+
     pub fn select(&mut self, code: &str) {
         self.select_inner(code, true);
     }
@@ -155,5 +166,105 @@ impl I18n {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const LOCALES: &[(&str, &str)] = &[
+        ("en", include_str!("../../../locales/en.json")),
+        ("it", include_str!("../../../locales/it.json")),
+        ("es", include_str!("../../../locales/es.json")),
+        ("fr", include_str!("../../../locales/fr.json")),
+        ("de", include_str!("../../../locales/de.json")),
+        ("pt", include_str!("../../../locales/pt.json")),
+    ];
+
+    fn parse(text: &str) -> BTreeMap<String, String> {
+        serde_json::from_str(text).expect("locale file must be a JSON string map")
+    }
+
+    fn placeholders(text: &str) -> (usize, usize) {
+        (text.matches("{}").count(), text.matches("{:.0}").count())
+    }
+
+    #[test]
+    fn locales_have_exact_key_parity() {
+        let english = parse(LOCALES[0].1);
+        let english_keys: BTreeSet<&String> = english.keys().collect();
+        assert!(!english.is_empty());
+        for (code, text) in LOCALES {
+            let locale = parse(text);
+            let keys: BTreeSet<&String> = locale.keys().collect();
+            assert_eq!(
+                keys, english_keys,
+                "key set of {code}.json differs from en.json"
+            );
+            for (key, value) in &locale {
+                assert!(
+                    !value.trim().is_empty(),
+                    "{code}.json: empty value for {key:?}"
+                );
+                assert_eq!(
+                    placeholders(value),
+                    placeholders(key),
+                    "{code}.json: placeholders of {key:?} must match the English template"
+                );
+                // Glyphs the bundled font lacks (rendered as boxes): keys and
+                // translations must use the ASCII spellings instead.
+                for glyph in [
+                    '\u{2192}', '\u{25cf}', '\u{2026}', '\u{2014}', '\u{b7}', '\u{d7}',
+                ] {
+                    assert!(
+                        !key.contains(glyph) && !value.contains(glyph),
+                        "{code}.json: {key:?} contains unsupported glyph {glyph:?}"
+                    );
+                }
+            }
+        }
+        // English is the source language: every value is its own key.
+        for (key, value) in &english {
+            assert_eq!(key, value, "en.json value must equal its key");
+        }
+    }
+
+    #[test]
+    fn every_literal_t_key_exists_in_english() {
+        let english = parse(LOCALES[0].1);
+        let main = include_str!("main.rs");
+        let mut rest = main;
+        let mut checked = 0;
+        while let Some(start) = rest.find(".t(") {
+            rest = rest[start + 3..].trim_start();
+            // Skip variable keys: t(status_label), t(if narrow { .. }), ...
+            let Some(quoted) = rest.strip_prefix('"') else {
+                continue;
+            };
+            rest = quoted;
+            let mut key = String::new();
+            let mut chars = rest.chars();
+            loop {
+                match chars.next() {
+                    Some('\\') => {
+                        if let Some(escaped) = chars.next() {
+                            key.push(escaped);
+                        }
+                    }
+                    Some('"') | None => break,
+                    Some(c) => key.push(c),
+                }
+            }
+            assert!(
+                english.contains_key(&key),
+                "main.rs uses i18n key missing from en.json: {key:?}"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 50,
+            "expected many literal t() keys, found {checked}"
+        );
     }
 }
