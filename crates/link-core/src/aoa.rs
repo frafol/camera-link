@@ -480,14 +480,14 @@ fn find_device(
     pid: u16,
 ) -> Option<Device<Context>> {
     let devices = context.devices().ok()?;
-    let mut list = devices.iter().collect::<Vec<_>>();
+    let list = devices.iter().collect::<Vec<_>>();
     if let Some(exact) = list
         .iter()
         .find(|d| d.bus_number() == bus && d.address() == address)
     {
         return Some(exact.clone());
     }
-    list.drain(..).find(|d| {
+    list.into_iter().find(|d| {
         d.device_descriptor()
             .map(|desc| desc.vendor_id() == vid && desc.product_id() == pid)
             .unwrap_or(false)
