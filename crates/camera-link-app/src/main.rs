@@ -504,6 +504,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Ensure background USB/OBS/HTTP threads never keep the process alive
+        // in Task Manager after the window is closed.
+        self.session = None;
+        self.connect_rx = None;
+        self.scan_rx = None;
+        std::process::exit(0);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe reapplies the OS theme; pin ours every frame.
         ctx.set_theme(egui::Theme::Dark);

@@ -349,6 +349,9 @@ fn run(
     // The phone re-enumerates as 18d1:2d00/2d01; poll for it.
     if accessory.is_none() {
         for _ in 0..60 {
+            if matches!(control.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                return Ok(());
+            }
             if let Some(found) = find_existing_accessory(&context) {
                 accessory = Some(found);
                 break;
