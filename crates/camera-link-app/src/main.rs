@@ -830,47 +830,43 @@ fn spawn_obs_republisher() -> std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpS
 }
 
 fn install_driver(vid_hex: &str, pid_hex: &str) -> i32 {
-    #[cfg(target_os = "windows")]
-    {
-        let vid = u16::from_str_radix(vid_hex, 16).unwrap_or(0);
-        let pid = u16::from_str_radix(pid_hex, 16).unwrap_or(0);
-        // Also bind the accessory-mode identity the phone re-enumerates as.
-        let results = [
-            (
-                "phone",
-                wdi_rs::DriverInstaller::for_device(vid, pid).install(),
-            ),
-            (
-                "accessory",
-                wdi_rs::DriverInstaller::for_device(0x18D1, 0x2D00).install(),
-            ),
-            (
-                "accessory-adb",
-                wdi_rs::DriverInstaller::for_device(0x18D1, 0x2D01).install(),
-            ),
-        ];
-        let ok = results.iter().all(|(_, r)| r.is_ok());
-        let report = results
-            .iter()
-            .map(|(name, r)| match r {
-                Ok(()) => format!("{name}: ok"),
-                Err(e) => format!("{name}: {e:?}"),
+    // Elevated helper: download Zadig (libwdi's official tool) and launch it.
+    // Zadig installs the WinUSB driver; the user selects the phone/accessory
+    // device and clicks "Replace Driver" / "Install WCID Driver".
+    let _ = (vid_hex, pid_hex);
+    let zadig = std::env::temp_dir().join("zadig-2.9.exe");
+    let downloaded = zadig.exists()
+        || ureq::get("https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe")
+            .timeout(std::time::Duration::from_secs(60))
+            .call()
+            .and_then(|response| {
+                let mut bytes = Vec::new();
+                response
+                    .into_reader()
+                    .read_to_end(&mut bytes)
+                    .map_err(ureq::Error::from)?;
+                std::fs::write(&zadig, bytes).map_err(ureq::Error::from)
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let _ = std::fs::write(
-            driver_result_path(),
-            format!("{}\n{report}", if ok { "ok" } else { "error" }),
-        );
-        if ok {
-            0
-        } else {
-            1
+            .is_ok();
+    let (ok, report) = if downloaded {
+        match std::process::Command::new(&zadig).spawn() {
+            Ok(_) => (
+                true,
+                "Zadig opened. Select the phone (or 18D1:2D00 accessory), choose WinUSB,                  click Replace/Install Driver, then reconnect the cable."
+                    .to_string(),
+            ),
+            Err(e) => (false, format!("could not launch Zadig: {e}")),
         }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (vid_hex, pid_hex);
+    } else {
+        (false, "Zadig download failed".to_string())
+    };
+    let _ = std::fs::write(
+        driver_result_path(),
+        format!("{}\n{report}", if ok { "ok" } else { "error" }),
+    );
+    if ok {
+        0
+    } else {
         1
     }
 }
@@ -1095,7 +1091,7 @@ impl App {
             if text.starts_with("ok") {
                 self.error = None;
                 self.status =
-                    "Windows driver installed. Reconnect the cable, then scan again.".into();
+                    "Driver tool ready. After installing WinUSB in Zadig, reconnect the cable and scan again.".into();
                 self.scan();
             } else {
                 self.error = Some(format!(
