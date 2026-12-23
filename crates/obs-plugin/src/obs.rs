@@ -108,7 +108,9 @@ struct ObsSourceFrame {
 }
 
 extern "C" {
-    fn obs_register_source(info: *mut ObsSourceInfo);
+    // obs_register_source is a static inline in obs-source.h; the exported
+    // symbol is obs_register_source_s(info, sizeof(info)).
+    fn obs_register_source_s(info: *mut ObsSourceInfo, size: usize);
     fn obs_source_output_video(source: *mut c_void, frame: *const ObsSourceFrame);
     fn video_format_get_parameters(
         space: c_int,
@@ -327,7 +329,10 @@ pub extern "C" fn obs_module_ver() -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn obs_module_load() -> bool {
-    obs_register_source(std::ptr::addr_of_mut!(SOURCE_INFO));
+    obs_register_source_s(
+        std::ptr::addr_of_mut!(SOURCE_INFO),
+        std::mem::size_of::<ObsSourceInfo>(),
+    );
     true
 }
 
