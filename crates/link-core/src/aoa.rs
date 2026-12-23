@@ -315,11 +315,16 @@ fn run(
     // The Android app may not have opened the accessory stream yet (first
     // connection waits on the user's prompt). Retry Hello for ~30 s instead
     // of failing the whole connection after one 2 s write.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         match handle.write_bulk(endpoints.write, &hello, Duration::from_millis(500)) {
             Ok(_) => break,
             Err(rusb::Error::Timeout) | Err(rusb::Error::Io) if Instant::now() < deadline => {
+                // The phone only opens the accessory stream once LIVE is
+                // started in USB (Camera Link) mode; until then bulk writes
+                // stall or fail with I/O errors. Clear any endpoint halt
+                // and keep waiting for the user.
+                let _ = handle.clear_halt(endpoints.write);
                 match control.try_recv() {
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     _ => std::thread::sleep(Duration::from_millis(250)),
@@ -327,7 +332,7 @@ fn run(
             }
             Err(error) => {
                 return Err(aoa_error(
-                    "could not initialize USB accessory (approve the prompt on the phone, then retry)",
+                    "could not initialize USB accessory: approve the prompt on the phone and start LIVE in USB (Camera Link) mode, then retry",
                     error,
                 ));
             }
