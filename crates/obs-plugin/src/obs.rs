@@ -1,8 +1,8 @@
 //! Manual libobs FFI registration: async video source "Camera Link".
 //!
-//! Layouts follow libobs `obs-source.h` / `obs.h` (OBS 29-31). The source
-//! info struct carries trailing reserved space so a newer libobs copying a
-//! larger struct never reads past our static.
+//! Layouts follow libobs `obs-source.h` / `obs.h` (OBS 30-31). Passing the exact
+//! `sizeof(struct obs_source_info)` is critical because `obs_register_source_s`
+//! rejects any struct larger than libobs expects.
 
 use super::FrameReceiver;
 use std::ffi::{c_char, c_int, c_long, c_void};
@@ -15,8 +15,8 @@ const OBS_SOURCE_VIDEO: u32 = 1 << 0;
 const OBS_SOURCE_ASYNC: u32 = 1 << 2;
 const OBS_SOURCE_DO_NOT_DUPLICATE: u32 = 1 << 7;
 const VIDEO_FORMAT_I420: c_int = 1;
-const VIDEO_CS_709: c_int = 1;
-const VIDEO_RANGE_PARTIAL: c_int = 0;
+const VIDEO_CS_709: c_int = 2;
+const VIDEO_RANGE_PARTIAL: c_int = 1;
 const OBS_ICON_TYPE_CAMERA: c_int = 9;
 
 type Callback = Option<unsafe extern "C" fn(*mut c_void)>;
@@ -81,7 +81,6 @@ struct ObsSourceInfo {
     missing_files: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     video_get_color_space: Option<unsafe extern "C" fn(*mut c_void, usize, *const c_int) -> c_int>,
     filter_add: Callback2,
-    _reserved: [usize; 32],
 }
 
 // SAFETY: static, only read by libobs after registration.
@@ -208,6 +207,8 @@ unsafe extern "C" fn create(_settings: *mut c_void, source: *mut c_void) -> *mut
                 }
                 if !stop.load(Ordering::Relaxed) {
                     // Desktop app went away: clear the texture, then retry.
+                    width.store(0, Ordering::Relaxed);
+                    height.store(0, Ordering::Relaxed);
                     obs_source_output_video(source, std::ptr::null());
                     std::thread::sleep(Duration::from_millis(500));
                 }
@@ -305,7 +306,6 @@ static mut SOURCE_INFO: ObsSourceInfo = ObsSourceInfo {
     missing_files: None,
     video_get_color_space: None,
     filter_add: None,
-    _reserved: [0; 32],
 };
 
 static mut MODULE_POINTER: *mut c_void = std::ptr::null_mut();
@@ -376,7 +376,7 @@ mod tests {
         );
         assert_eq!(
             offset_of!(ObsSourceInfo, filter_add) + ptr,
-            offset_of!(ObsSourceInfo, _reserved)
+            std::mem::size_of::<ObsSourceInfo>()
         );
         assert_eq!(OBS_SOURCE_DO_NOT_DUPLICATE, 1 << 7);
     }
