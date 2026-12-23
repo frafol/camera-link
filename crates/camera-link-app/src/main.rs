@@ -295,7 +295,10 @@ impl App {
                 }
             }
         }
-        for event in events {
+        let last_packet = events
+            .iter()
+            .rposition(|e| matches!(e, LinkEvent::Packet(_)));
+        for (index, event) in events.into_iter().enumerate() {
             match event {
                 LinkEvent::Connected { kind, device_name } => {
                     self.transport = Some(kind);
@@ -308,7 +311,9 @@ impl App {
                         let _ = session.control.send(Packet::RequestKeyframe);
                     }
                 }
-                LinkEvent::Packet(packet) => self.on_packet(ctx, packet),
+                LinkEvent::Packet(packet) => {
+                    self.on_packet(ctx, packet, Some(index) == last_packet)
+                }
                 LinkEvent::Disconnected(reason) => {
                     self.reset_session(reason, None);
                     return;
@@ -337,7 +342,7 @@ impl App {
         }
     }
 
-    fn on_packet(&mut self, ctx: &egui::Context, packet: Packet) {
+    fn on_packet(&mut self, ctx: &egui::Context, packet: Packet, upload_texture: bool) {
         // Republish for the OBS plugin before decoding for the preview.
         if matches!(packet, Packet::Config { .. } | Packet::Frame { .. }) {
             let message = encode_message(&packet);
@@ -373,6 +378,13 @@ impl App {
                 }
                 annexb.extend_from_slice(&data);
                 if let Ok(Some(yuv)) = decoder.decode(&annexb) {
+                    // Decode every frame (deltas depend on them) but only
+                    // convert/upload the newest one in this batch.
+                    if !upload_texture {
+                        self.frames_decoded += 1;
+                        self.fps_window_frames += 1;
+                        return;
+                    }
                     let (width, height) = yuv.dimensions();
                     let mut rgb = vec![0u8; width * height * 3];
                     yuv.write_rgb8(&mut rgb);
@@ -484,7 +496,7 @@ impl eframe::App for App {
             || self.phase == Phase::Connecting
             || self.phase == Phase::Scanning
         {
-            ctx.request_repaint_after(Duration::from_millis(80));
+            ctx.request_repaint(); // preview must not be capped at ~12 fps
         }
 
         if self.preview_fullscreen {
