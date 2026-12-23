@@ -171,7 +171,7 @@ fn run_forwarded(
             Err(e) => return Err(format!("companion handshake failed: {e}")),
         };
         if read == 0 {
-            return Err("phone closed the companion connection".into());
+            return Err("phone closed the companion connection: on the phone, start Live in USB (ADB fallback) mode first, then connect from Camera Link".into());
         }
         buffer.extend_from_slice(&chunk[..read]);
         if buffer.len() > 16 * 1024 && find(&buffer, b"\r\n\r\n").is_none() {

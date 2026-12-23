@@ -1293,7 +1293,7 @@ fn install_driver(vid_hex: &str, pid_hex: &str) -> i32 {
                 match std::process::Command::new(&zadig).spawn() {
                     Ok(_) => (
                         true,
-                        "Zadig opened after SHA-256 verification. Select the phone/accessory, choose WinUSB, click Replace/Install Driver, then reconnect the cable.".to_string(),
+                        "Zadig opened after SHA-256 verification. In Zadig open Options > List All Devices first (phones with a driver are hidden otherwise), select the phone/accessory, choose WinUSB, click Replace/Install Driver, then reconnect the cable.".to_string(),
                     ),
                     Err(error) => (false, format!("could not launch verified Zadig: {error}")),
                 }
