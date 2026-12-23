@@ -1,11 +1,17 @@
 name: Release
 
-# Tag a version (v0.1.0) to publish installers. The in-app update checker
-# reads the latest stable release, downloads the installer for its platform
-# and verifies it against SHA256SUMS.txt before offering to open it.
+# Fully automated releases: bump the workspace version in Cargo.toml and
+# merge to main (or run this workflow manually). It builds the installers,
+# generates and verifies SHA256SUMS.txt, creates the v<version> tag and
+# publishes the GitHub release by itself. If that version is already
+# released, the publish job is skipped. The in-app update checker reads the
+# latest stable release and verifies downloads against SHA256SUMS.txt.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
 
 permissions:
@@ -74,21 +80,43 @@ jobs:
   publish:
     name: Publish release with SHA-256 sums
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Read workspace version
+        id: version
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Skip when this version is already released
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${{ steps.version.outputs.tag }} already exists, skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v4
+        if: steps.existing.outputs.exists != 'true'
         with:
           path: installers
           merge-multiple: true
       - name: Generate and verify SHA256SUMS.txt
+        if: steps.existing.outputs.exists != 'true'
         working-directory: installers
         run: |
           sha256sum camera-link-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
+        if: steps.existing.outputs.exists != 'true'
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Camera Link ${{ steps.version.outputs.tag }}
           files: installers/*
           generate_release_notes: true
           fail_on_unmatched_files: true
