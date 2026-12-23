@@ -95,6 +95,8 @@ struct App {
     driver_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     scan_rx: Option<std::sync::mpsc::Receiver<Result<Vec<UsbCandidate>, String>>>,
     connect_rx: Option<std::sync::mpsc::Receiver<Result<LinkSession, String>>>,
+    preview_fullscreen: bool,
+    video_window_open: bool,
 }
 
 impl App {
@@ -136,6 +138,8 @@ impl App {
             driver_rx: None,
             scan_rx: None,
             connect_rx: None,
+            preview_fullscreen: false,
+            video_window_open: false,
         }
     }
 
@@ -291,7 +295,10 @@ impl App {
                 }
             }
         }
-        for event in events {
+        let last_packet = events
+            .iter()
+            .rposition(|e| matches!(e, LinkEvent::Packet(_)));
+        for (index, event) in events.into_iter().enumerate() {
             match event {
                 LinkEvent::Connected { kind, device_name } => {
                     self.transport = Some(kind);
@@ -304,7 +311,9 @@ impl App {
                         let _ = session.control.send(Packet::RequestKeyframe);
                     }
                 }
-                LinkEvent::Packet(packet) => self.on_packet(ctx, packet),
+                LinkEvent::Packet(packet) => {
+                    self.on_packet(ctx, packet, Some(index) == last_packet)
+                }
                 LinkEvent::Disconnected(reason) => {
                     self.reset_session(reason, None);
                     return;
@@ -333,7 +342,7 @@ impl App {
         }
     }
 
-    fn on_packet(&mut self, ctx: &egui::Context, packet: Packet) {
+    fn on_packet(&mut self, ctx: &egui::Context, packet: Packet, upload_texture: bool) {
         // Republish for the OBS plugin before decoding for the preview.
         if matches!(packet, Packet::Config { .. } | Packet::Frame { .. }) {
             let message = encode_message(&packet);
@@ -369,10 +378,36 @@ impl App {
                 }
                 annexb.extend_from_slice(&data);
                 if let Ok(Some(yuv)) = decoder.decode(&annexb) {
+                    // Decode every frame (deltas depend on them) but only
+                    // convert/upload the newest one in this batch.
+                    if !upload_texture {
+                        self.frames_decoded += 1;
+                        self.fps_window_frames += 1;
+                        return;
+                    }
                     let (width, height) = yuv.dimensions();
-                    let mut rgb = vec![0u8; width * height * 3];
-                    yuv.write_rgb8(&mut rgb);
-                    let image = egui::ColorImage::from_rgb([width, height], &rgb);
+                    // Preview conversion at half resolution for large
+                    // frames: full-res CPU RGB conversion every frame is
+                    // what made the preview lag despite 50-60 decoded FPS.
+                    let step = if width > 1600 { 2 } else { 1 };
+                    let (out_w, out_h) = (width / step, height / step);
+                    let (ys, us, vs) = yuv.strides();
+                    let (yp, up, vp) = (yuv.y(), yuv.u(), yuv.v());
+                    let mut rgb = vec![0u8; out_w * out_h * 3];
+                    for oy in 0..out_h {
+                        let y = oy * step;
+                        for ox in 0..out_w {
+                            let x = ox * step;
+                            let yy = yp[y * ys + x] as f32;
+                            let uu = up[(y / 2) * us + x / 2] as f32 - 128.0;
+                            let vv = vp[(y / 2) * vs + x / 2] as f32 - 128.0;
+                            let i = (oy * out_w + ox) * 3;
+                            rgb[i] = (yy + 1.5748 * vv).clamp(0.0, 255.0) as u8;
+                            rgb[i + 1] = (yy - 0.1873 * uu - 0.4681 * vv).clamp(0.0, 255.0) as u8;
+                            rgb[i + 2] = (yy + 1.8556 * uu).clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    let image = egui::ColorImage::from_rgb([out_w, out_h], &rgb);
                     match &mut self.texture {
                         Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
                         None => {
@@ -480,7 +515,51 @@ impl eframe::App for App {
             || self.phase == Phase::Connecting
             || self.phase == Phase::Scanning
         {
-            ctx.request_repaint_after(Duration::from_millis(80));
+            ctx.request_repaint(); // preview must not be capped at ~12 fps
+        }
+
+        if self.preview_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::F)) {
+                self.preview_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            } else {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                    .show(ctx, |ui| {
+                        if let Some(texture) = &self.texture {
+                            draw_video(ui, texture);
+                        }
+                    });
+                return;
+            }
+        }
+        if self.video_window_open {
+            let texture = self.texture.clone();
+            let mut open = true;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("camera-link-video"),
+                egui::ViewportBuilder::default()
+                    .with_title("Camera Link — video")
+                    .with_inner_size([960.0, 540.0]),
+                |ctx, _class| {
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        open = false;
+                    }
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                        .show(ctx, |ui| {
+                            if let Some(texture) = &texture {
+                                draw_video(ui, texture);
+                            } else {
+                                ui.centered_and_justified(|ui| {
+                                    ui.label("Waiting for video…");
+                                });
+                            }
+                        });
+                },
+            );
+            self.video_window_open = open;
         }
 
         let panel = egui::Frame::new()
@@ -882,6 +961,12 @@ impl App {
                     self.measured_fps,
                     self.frames_decoded
                 ));
+                if ui.button("Fullscreen").clicked() {
+                    self.preview_fullscreen = true;
+                }
+                if ui.button("Open video window").clicked() {
+                    self.video_window_open = true;
+                }
                 if ui.button("Disconnect").clicked() {
                     self.disconnect();
                 }
@@ -1293,7 +1378,7 @@ fn install_driver(vid_hex: &str, pid_hex: &str) -> i32 {
                 match std::process::Command::new(&zadig).spawn() {
                     Ok(_) => (
                         true,
-                        "Zadig opened after SHA-256 verification. Select the phone/accessory, choose WinUSB, click Replace/Install Driver, then reconnect the cable.".to_string(),
+                        "Zadig opened after SHA-256 verification. In Zadig open Options > List All Devices first (phones with a driver are hidden otherwise), select the phone/accessory, choose WinUSB, click Replace/Install Driver, then reconnect the cable.".to_string(),
                     ),
                     Err(error) => (false, format!("could not launch verified Zadig: {error}")),
                 }
@@ -1632,4 +1717,17 @@ impl App {
             }
         }
     }
+}
+
+/// Draws the video texture filling the available space, preserving aspect.
+fn draw_video(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+    let available = ui.available_size();
+    let size = texture.size_vec2();
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let scale = (available.x / size.x).min(available.y / size.y).max(0.01);
+    ui.centered_and_justified(|ui| {
+        ui.image((texture.id(), size * scale));
+    });
 }
