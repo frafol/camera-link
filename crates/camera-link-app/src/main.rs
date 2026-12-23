@@ -95,6 +95,8 @@ struct App {
     driver_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     scan_rx: Option<std::sync::mpsc::Receiver<Result<Vec<UsbCandidate>, String>>>,
     connect_rx: Option<std::sync::mpsc::Receiver<Result<LinkSession, String>>>,
+    preview_fullscreen: bool,
+    video_window_open: bool,
 }
 
 impl App {
@@ -136,6 +138,8 @@ impl App {
             driver_rx: None,
             scan_rx: None,
             connect_rx: None,
+            preview_fullscreen: false,
+            video_window_open: false,
         }
     }
 
@@ -481,6 +485,50 @@ impl eframe::App for App {
             || self.phase == Phase::Scanning
         {
             ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
+        if self.preview_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::F)) {
+                self.preview_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            } else {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                    .show(ctx, |ui| {
+                        if let Some(texture) = &self.texture {
+                            draw_video(ui, texture);
+                        }
+                    });
+                return;
+            }
+        }
+        if self.video_window_open {
+            let texture = self.texture.clone();
+            let mut open = true;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("camera-link-video"),
+                egui::ViewportBuilder::default()
+                    .with_title("Camera Link — video")
+                    .with_inner_size([960.0, 540.0]),
+                |ctx, _class| {
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        open = false;
+                    }
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                        .show(ctx, |ui| {
+                            if let Some(texture) = &texture {
+                                draw_video(ui, texture);
+                            } else {
+                                ui.centered_and_justified(|ui| {
+                                    ui.label("Waiting for video…");
+                                });
+                            }
+                        });
+                },
+            );
+            self.video_window_open = open;
         }
 
         let panel = egui::Frame::new()
@@ -882,6 +930,12 @@ impl App {
                     self.measured_fps,
                     self.frames_decoded
                 ));
+                if ui.button("Fullscreen").clicked() {
+                    self.preview_fullscreen = true;
+                }
+                if ui.button("Open video window").clicked() {
+                    self.video_window_open = true;
+                }
                 if ui.button("Disconnect").clicked() {
                     self.disconnect();
                 }
@@ -1632,4 +1686,17 @@ impl App {
             }
         }
     }
+}
+
+/// Draws the video texture filling the available space, preserving aspect.
+fn draw_video(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+    let available = ui.available_size();
+    let size = texture.size_vec2();
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let scale = (available.x / size.x).min(available.y / size.y).max(0.01);
+    ui.centered_and_justified(|ui| {
+        ui.image((texture.id(), size * scale));
+    });
 }
