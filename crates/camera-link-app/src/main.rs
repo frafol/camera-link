@@ -386,9 +386,28 @@ impl App {
                         return;
                     }
                     let (width, height) = yuv.dimensions();
-                    let mut rgb = vec![0u8; width * height * 3];
-                    yuv.write_rgb8(&mut rgb);
-                    let image = egui::ColorImage::from_rgb([width, height], &rgb);
+                    // Preview conversion at half resolution for large
+                    // frames: full-res CPU RGB conversion every frame is
+                    // what made the preview lag despite 50-60 decoded FPS.
+                    let step = if width > 1600 { 2 } else { 1 };
+                    let (out_w, out_h) = (width / step, height / step);
+                    let (ys, us, vs) = yuv.strides();
+                    let (yp, up, vp) = (yuv.y(), yuv.u(), yuv.v());
+                    let mut rgb = vec![0u8; out_w * out_h * 3];
+                    for oy in 0..out_h {
+                        let y = oy * step;
+                        for ox in 0..out_w {
+                            let x = ox * step;
+                            let yy = yp[y * ys + x] as f32;
+                            let uu = up[(y / 2) * us + x / 2] as f32 - 128.0;
+                            let vv = vp[(y / 2) * vs + x / 2] as f32 - 128.0;
+                            let i = (oy * out_w + ox) * 3;
+                            rgb[i] = (yy + 1.5748 * vv).clamp(0.0, 255.0) as u8;
+                            rgb[i + 1] = (yy - 0.1873 * uu - 0.4681 * vv).clamp(0.0, 255.0) as u8;
+                            rgb[i + 2] = (yy + 1.8556 * uu).clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    let image = egui::ColorImage::from_rgb([out_w, out_h], &rgb);
                     match &mut self.texture {
                         Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
                         None => {
