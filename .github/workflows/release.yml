@@ -47,7 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+          sudo apt-get install -y libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev patchelf
       - name: Tests before packaging
         run: cargo test -p link-protocol -p link-core
       - name: Build release binary
