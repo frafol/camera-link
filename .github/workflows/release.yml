@@ -47,7 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev patchelf libfuse2t64
+          sudo apt-get install -y libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev patchelf libfuse2t64 libobs-dev pkg-config
       - name: Tests before packaging
         run: cargo test -p link-protocol -p link-core
       - name: Build release binary
@@ -65,6 +65,48 @@ jobs:
           chmod 755 "$appimage_tools/AppRun-x86_64"
       - name: Package installer
         run: cargo packager --release --formats ${{ matrix.formats }} -p camera-link-app
+      - name: Build experimental OBS plugin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OBS_VERSION: 31.1.2
+        run: |
+          mkdir -p dist obs-lib
+          case "${{ matrix.label }}" in
+            linux-x64)
+              obs_lib_dir="$(pkg-config --variable=libdir libobs)"
+              obs_api_ver="$(pkg-config --modversion libobs | sed -E 's/[^0-9.].*$//')"
+              test -f "$obs_lib_dir/libobs.so"
+              test -n "$obs_api_ver"
+              OBS_LIB_DIR="$obs_lib_dir" OBS_API_VER="$obs_api_ver" \
+                cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
+              cp crates/obs-plugin/target/release/libcamera_link_obs.so dist/camera-link-obs-linux-x64.so
+              ;;
+            windows-x64)
+              gh release download "$OBS_VERSION" --repo obsproject/obs-studio --pattern '*Windows-x64.zip' --dir obs-dl
+              unzip -o obs-dl/*.zip -d obs-dl/extracted >/dev/null
+              obs_dll=$(find obs-dl/extracted -name obs.dll | head -1)
+              echo "obs.dll: $obs_dll"
+              dumpbin=$(find "/c/Program Files/Microsoft Visual Studio" -name dumpbin.exe | head -1)
+              libtool=$(dirname "$dumpbin")/lib.exe
+              "$dumpbin" -exports "$obs_dll" | awk 'NR>19 && $4 ~ /^[A-Za-z_]/ {print $4}' > obs-lib/exports.txt
+              { echo EXPORTS; cat obs-lib/exports.txt; } > obs-lib/obs.def
+              "$libtool" -def:obs-lib/obs.def -out:obs-lib/obs.lib -machine:x64
+              OBS_LIB_DIR="$PWD/obs-lib" OBS_API_VER=31.1.2 cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
+              cp crates/obs-plugin/target/release/camera_link_obs.dll dist/camera-link-obs-windows-x64.dll
+              ;;
+            macos-arm64)
+              gh release download "$OBS_VERSION" --repo obsproject/obs-studio --pattern '*macOS-Apple.dmg' --dir obs-dl
+              mkdir -p /tmp/obs-mnt
+              hdiutil attach obs-dl/*.dmg -nobrowse -mountpoint /tmp/obs-mnt
+              libobs=$(find /tmp/obs-mnt -name 'libobs*.dylib' | head -1)
+              echo "libobs: $libobs"
+              cp "$libobs" obs-lib/libobs.dylib
+              hdiutil detach /tmp/obs-mnt
+              OBS_LIB_DIR="$PWD/obs-lib" OBS_API_VER=31.1.2 cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
+              cp crates/obs-plugin/target/release/libcamera_link_obs.dylib dist/camera-link-obs-macos-arm64.dylib
+              ;;
+          esac
       - name: Normalize asset names
         shell: bash
         run: |

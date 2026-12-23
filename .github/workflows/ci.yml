@@ -36,6 +36,8 @@ jobs:
         run: cargo check -p camera-link-app
       - name: OBS plugin receiver core compiles
         run: cargo check --manifest-path crates/obs-plugin/Cargo.toml
+      - name: OBS plugin module compiles
+        run: cargo check --manifest-path crates/obs-plugin/Cargo.toml --features obs
       - name: Release binary
         run: cargo build --release -p camera-link-app
       - name: Upload binary
