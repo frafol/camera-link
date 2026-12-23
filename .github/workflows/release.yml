@@ -55,7 +55,10 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
       - name: Package installer
-        run: cargo packager --release --formats ${{ matrix.formats }} -p camera-link-app
+        shell: bash
+        run: |
+          umask 022
+          cargo packager --release --formats ${{ matrix.formats }} -p camera-link-app
       - name: Build OBS plugin
         continue-on-error: ${{ matrix.label == 'macos-arm64' }}
         shell: bash
@@ -70,7 +73,7 @@ jobs:
               ;;
             windows-x64)
               gh release download --repo obsproject/obs-studio --pattern '*Windows*.zip' --dir obs-dl
-              unzip -o obs-dl/*.zip -d obs-dl/extracted >/dev/null
+              powershell -NoProfile -Command "Expand-Archive -Force -Path (Get-ChildItem obs-dl/*.zip | Select-Object -First 1).FullName -DestinationPath obs-dl/extracted" 
               obs_dll=$(find obs-dl/extracted -name obs.dll | head -1)
               echo "obs.dll: $obs_dll"
               vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
