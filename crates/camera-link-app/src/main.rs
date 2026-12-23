@@ -69,6 +69,7 @@ struct App {
     error: Option<String>,
     decoder: Option<Decoder>,
     sps_pps: Vec<u8>,
+    rgb_buf: Vec<u8>,
     texture: Option<egui::TextureHandle>,
     frame_size: (u32, u32),
     stream_fps: u8,
@@ -113,6 +114,7 @@ impl App {
             error: None,
             decoder: None,
             sps_pps: Vec::new(),
+            rgb_buf: Vec::new(),
             texture: None,
             frame_size: (0, 0),
             stream_fps: 0,
@@ -394,7 +396,8 @@ impl App {
                     let (out_w, out_h) = (width / step, height / step);
                     let (ys, us, vs) = yuv.strides();
                     let (yp, up, vp) = (yuv.y(), yuv.u(), yuv.v());
-                    let mut rgb = vec![0u8; out_w * out_h * 3];
+                    self.rgb_buf.resize(out_w * out_h * 3, 0);
+                    let rgb = &mut self.rgb_buf;
                     for oy in 0..out_h {
                         let y = oy * step;
                         for ox in 0..out_w {
@@ -408,7 +411,7 @@ impl App {
                             rgb[i + 2] = (yy + 1.8556 * uu).clamp(0.0, 255.0) as u8;
                         }
                     }
-                    let image = egui::ColorImage::from_rgb([out_w, out_h], &rgb);
+                    let image = egui::ColorImage::from_rgb([out_w, out_h], rgb);
                     match &mut self.texture {
                         Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
                         None => {
@@ -520,7 +523,7 @@ impl eframe::App for App {
             ctx.request_repaint(); // smooth animations and 60fps preview
         } else {
             // Gentle ambient animation in idle state without spinning CPU.
-            ctx.request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         if self.preview_fullscreen {
@@ -1530,8 +1533,12 @@ fn download_and_install_usbdk() -> Result<(), String> {
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output()
             .map_err(|e| format!("Could not start silent driver installer: {e}"))?;
-        if output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        if code == 0 {
             Ok(())
+        } else if code == 3010 || code == 1641 {
+            // ERROR_SUCCESS_REBOOT_REQUIRED (3010) / ERROR_SUCCESS_REBOOT_INITIATED (1641)
+            Err("UsbDk driver installed successfully. Restart your computer once to complete setup, then connect your phone (or use ADB fallback in the meantime).".into())
         } else {
             Err("Administrator prompt was cancelled or UsbDk installation failed. Click Connect to retry.".into())
         }

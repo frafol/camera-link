@@ -156,6 +156,16 @@ fn aoa_error(context: &str, error: rusb::Error) -> String {
                 format!("{context}: permission denied opening the phone. Unlock it, approve the accessory prompt, then retry.")
             }
         }
+        rusb::Error::Other => {
+            #[cfg(target_os = "windows")]
+            {
+                format!("{context}: USB driver error (Other). If you just installed UsbDk, restart your computer once, then reconnect the cable. Alternatively, use the ADB fallback.")
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                format!("{context}: USB error (Other). Reconnect the cable and retry.")
+            }
+        }
         other => format!("{context}: {other}"),
     }
 }
@@ -299,13 +309,29 @@ pub fn connect(candidate: UsbCandidate) -> Result<LinkSession, String> {
     })
 }
 
+fn find_existing_accessory(context: &Context) -> Option<Device<Context>> {
+    context.devices().ok()?.iter().find(|device| {
+        device
+            .device_descriptor()
+            .map(|d| {
+                d.vendor_id() == GOOGLE_VID
+                    && (d.product_id() == ACCESSORY_PID || d.product_id() == ACCESSORY_ADB_PID)
+            })
+            .unwrap_or(false)
+    })
+}
+
 fn run(
     candidate: UsbCandidate,
     events: &mpsc::Sender<LinkEvent>,
     control: &mpsc::Receiver<Packet>,
 ) -> Result<(), String> {
     let (context, _) = create_context()?;
-    if !candidate.already_accessory {
+    // Never send AOA START if an accessory device is already present on the bus:
+    // re-sending START fires USB_ACCESSORY_ATTACHED again on Android and opens
+    // the Camera app repeatedly.
+    let mut accessory = find_existing_accessory(&context);
+    if accessory.is_none() && !candidate.already_accessory {
         let device = find_device(
             &context,
             candidate.bus,
@@ -321,22 +347,14 @@ fn run(
     }
 
     // The phone re-enumerates as 18d1:2d00/2d01; poll for it.
-    let mut accessory = None;
-    for _ in 0..60 {
-        for device in context.devices().map_err(|e| e.to_string())?.iter() {
-            if let Ok(d) = device.device_descriptor() {
-                if d.vendor_id() == GOOGLE_VID
-                    && (d.product_id() == ACCESSORY_PID || d.product_id() == ACCESSORY_ADB_PID)
-                {
-                    accessory = Some(device);
-                    break;
-                }
+    if accessory.is_none() {
+        for _ in 0..60 {
+            if let Some(found) = find_existing_accessory(&context) {
+                accessory = Some(found);
+                break;
             }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        if accessory.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
     }
     let device = accessory.ok_or_else(|| {
         #[cfg(target_os = "windows")]
