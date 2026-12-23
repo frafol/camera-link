@@ -298,7 +298,16 @@ pub fn connect(candidate: UsbCandidate) -> Result<LinkSession, String> {
     let (event_tx, event_rx) = mpsc::channel();
     let (control_tx, control_rx) = mpsc::channel::<Packet>();
     let worker = std::thread::spawn(move || {
+        crate::log(&format!(
+            "connect v{} {:04x}:{:04x} accessory={} usbdk={}",
+            env!("CARGO_PKG_VERSION"),
+            candidate.vid,
+            candidate.pid,
+            candidate.already_accessory,
+            is_usbdk_available(),
+        ));
         if let Err(error) = run(candidate, &event_tx, &control_rx) {
+            crate::log(&format!("error: {error}"));
             let _ = event_tx.send(LinkEvent::Error(error));
         }
     });
@@ -359,6 +368,7 @@ fn run(
         .ok_or("phone disappeared before accessory switch")?;
         start_accessory_mode(&device)?;
         mark_start_sent();
+        crate::log("AOA START sent");
         drop(device);
         // Give the phone a moment to detach and re-enumerate in accessory mode.
         std::thread::sleep(Duration::from_millis(400));
@@ -387,6 +397,7 @@ fn run(
             "phone did not enter accessory mode. Reconnect the cable, unlock the phone, and approve the accessory prompt.".to_string()
         }
     })?;
+    crate::log("accessory device found");
     let endpoints = bulk_endpoints(&device)?;
     // On Windows, PnP/UsbDk can take a few hundred milliseconds after the new
     // 18d1:2d00/2d01 device node appears before open/claim succeeds.
@@ -434,7 +445,9 @@ fn run(
     // The Android app may not have opened the accessory stream yet (first
     // connection waits on the user's prompt). Retry Hello until the user
     // approves the prompt or disconnects.
+    crate::log("interface claimed, sending hello");
     let deadline = Instant::now() + Duration::from_secs(180);
+    let mut last_logged = None;
     loop {
         match handle.write_bulk(endpoints.write, &hello, Duration::from_millis(500)) {
             Ok(_) => break,
@@ -446,6 +459,10 @@ fn run(
                 // stall or fail with I/O errors. Keep waiting for the user,
                 // clearing the endpoint only when it is really halted: a
                 // clear on a healthy pipe resets its data toggle.
+                if last_logged != Some(error) {
+                    crate::log(&format!("hello not accepted yet: {error}"));
+                    last_logged = Some(error);
+                }
                 if error == rusb::Error::Pipe {
                     let _ = handle.clear_halt(endpoints.write);
                 }
@@ -462,6 +479,7 @@ fn run(
             }
         }
     }
+    crate::log("hello accepted, waiting for video");
     let _ = events.send(LinkEvent::Connected {
         kind: TransportKind::Aoa,
         device_name: candidate.name.clone(),
@@ -503,6 +521,7 @@ fn run(
                         continue;
                     }
                     synced = true;
+                    crate::log("first video data received");
                 }
                 decoder.feed(&buffer[..read]);
                 loop {
@@ -529,6 +548,7 @@ fn run(
             Ok(_) => {}
             Err(rusb::Error::Timeout) => {}
             Err(error) => {
+                crate::log(&format!("USB read failed: {error}"));
                 let _ = events.send(LinkEvent::Disconnected(format!("USB read failed: {error}")));
                 return Ok(());
             }

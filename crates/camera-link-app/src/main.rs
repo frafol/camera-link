@@ -20,6 +20,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
+    link_core::log(concat!("app start v", env!("CARGO_PKG_VERSION")));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Camera Link")
         .with_inner_size([1120.0, 780.0])
@@ -50,6 +51,7 @@ fn main() -> eframe::Result {
 /// libusb/UsbDk (scan or connection in progress), leaving a windowless
 /// process behind.
 fn terminate_process() -> ! {
+    link_core::log("process terminating");
     #[cfg(target_os = "windows")]
     {
         #[link(name = "kernel32")]
@@ -81,6 +83,7 @@ fn terminate_process() -> ! {
 fn arm_exit_watchdog() {
     static ARMED: std::sync::Once = std::sync::Once::new();
     ARMED.call_once(|| {
+        link_core::log("window close requested");
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(2));
             terminate_process();

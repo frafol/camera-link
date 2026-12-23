@@ -9,6 +9,33 @@ pub mod adb;
 pub mod aoa;
 pub mod update;
 
+/// Path of the diagnostic log, in the system temporary directory.
+pub fn log_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("camera-link.log")
+}
+
+/// Appends one timestamped line (seconds since the process started logging)
+/// to the diagnostic log. The file restarts once it passes 1 MB.
+pub fn log(message: &str) {
+    use std::io::Write;
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f32();
+    let path = log_path();
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "[{}] {elapsed:8.3} {message}", std::process::id());
+    }
+}
+
 use link_protocol::Packet;
 use std::sync::mpsc::{Receiver, Sender};
 

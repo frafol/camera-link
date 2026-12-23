@@ -40,7 +40,7 @@ jobs:
             formats: dmg
             asset_glob: "target/release/*.dmg"
             asset_name: camera-link-macos-arm64.dmg
-          - os: macos-13
+          - os: macos-15-intel
             label: macos-x64
             formats: dmg
             asset_glob: "target/release/*.dmg"
@@ -167,6 +167,8 @@ jobs:
   publish:
     name: Publish release with SHA-256 sums
     needs: build
+    # One failing optional platform must not block the whole release.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -196,6 +198,7 @@ jobs:
         if: steps.existing.outputs.exists != 'true'
         working-directory: installers
         run: |
+          test -f camera-link-windows-x64-setup.exe
           sha256sum camera-link-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
