@@ -553,13 +553,17 @@ dependencies = [
 
 [[package]]
 name = "camera-link-app"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
  "link-core",
  "link-protocol",
  "openh264",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "wdi-rs",
 ]
 
 [[package]]
@@ -1648,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "link-core"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "link-protocol",
  "rusb",
@@ -1659,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "link-protocol"
-version = "0.1.4"
+version = "0.2.0"
 
 [[package]]
 name = "linux-raw-sys"
@@ -3428,6 +3432,16 @@ dependencies = [
  "log",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "wdi-rs"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b864d62e00450b7e5af3e0f39e1b534dc3a13438f8f9f17747da540dd0ab581"
+dependencies = [
+ "log",
+ "tempfile",
 ]
 
 [[package]]

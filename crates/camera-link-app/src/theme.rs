@@ -44,7 +44,29 @@ pub fn apply(ctx: &egui::Context) {
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-    style.spacing.button_padding = egui::vec2(18.0, 10.0);
+    style.spacing.button_padding = egui::vec2(20.0, 12.0);
+    // Readable type scale: nothing in the UI goes below 14pt.
+    use egui::{FontFamily, FontId, TextStyle};
+    style.text_styles = [
+        (
+            TextStyle::Heading,
+            FontId::new(26.0, FontFamily::Proportional),
+        ),
+        (TextStyle::Body, FontId::new(16.5, FontFamily::Proportional)),
+        (
+            TextStyle::Button,
+            FontId::new(16.5, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Small,
+            FontId::new(14.0, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(15.0, FontFamily::Monospace),
+        ),
+    ]
+    .into();
     ctx.set_style(style);
 }
 
@@ -61,8 +83,13 @@ pub fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R)
 /// A Material 3 filled button.
 pub fn filled_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(egui::RichText::new(text).color(ON_PRIMARY).strong())
-            .fill(PRIMARY)
-            .corner_radius(egui::CornerRadius::same(20)),
+        egui::Button::new(
+            egui::RichText::new(text)
+                .color(ON_PRIMARY)
+                .strong()
+                .size(16.5),
+        )
+        .fill(PRIMARY)
+        .corner_radius(egui::CornerRadius::same(20)),
     )
 }

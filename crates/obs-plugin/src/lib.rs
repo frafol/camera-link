@@ -99,9 +99,4 @@ impl FrameReceiver {
 }
 
 #[cfg(feature = "obs")]
-mod obs_module {
-    //! libobs registration (built in CI against the target OBS version).
-    //! Registers an async video source that pulls frames from
-    //! [`super::FrameReceiver`] on its own thread and outputs them with
-    //! `obs_source_output_video` in I420.
-}
+mod obs;

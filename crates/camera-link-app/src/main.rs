@@ -7,6 +7,7 @@
 //! an ADB fallback; decoded frames are shown here and republished on a local
 //! socket for the OBS plugin.
 
+mod i18n;
 mod theme;
 
 use eframe::egui;
@@ -15,9 +16,15 @@ use link_core::{adb, aoa, update, LinkEvent, LinkSession, TransportKind};
 use link_protocol::{encode_message, Packet};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
+    // Elevated helper mode: install the WinUSB driver for one device, then exit.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1] == "--install-driver" {
+        std::process::exit(install_driver(&args[2], &args[3]));
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Camera Link")
@@ -75,6 +82,9 @@ struct App {
     update_download_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     verified_installer: Option<std::path::PathBuf>,
     obs_clients: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+    i18n: i18n::I18n,
+    obs_status: Option<String>,
+    obs_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
 }
 
 impl App {
@@ -103,6 +113,9 @@ impl App {
             update_download_rx: None,
             verified_installer: None,
             obs_clients: spawn_obs_republisher(),
+            i18n: i18n::I18n::new(),
+            obs_status: None,
+            obs_rx: None,
         }
     }
 
@@ -321,6 +334,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe reapplies the OS theme; pin ours every frame.
         ctx.set_theme(egui::Theme::Dark);
+        self.i18n.poll();
+        self.poll_obs_plugin();
         self.check_update();
         self.poll_update();
         self.poll_session(ctx);
@@ -353,20 +368,20 @@ impl App {
             ui.label(
                 egui::RichText::new("CAMERA LINK")
                     .strong()
-                    .size(15.0)
+                    .size(17.0)
                     .color(theme::ON_SURFACE),
             );
             ui.add_space(18.0);
             for (section, label) in [
-                (Section::Devices, "Dispositivi"),
-                (Section::Preview, "Anteprima"),
+                (Section::Devices, "Devices"),
+                (Section::Preview, "Preview"),
                 (Section::Obs, "OBS"),
-                (Section::Updates, "Aggiornamenti"),
+                (Section::Updates, "Updates"),
             ] {
                 let active = self.section == section;
                 let button = egui::Button::new(
-                    egui::RichText::new(label)
-                        .size(14.0)
+                    egui::RichText::new(self.i18n.t(label))
+                        .size(16.5)
                         .color(if active {
                             theme::ON_SURFACE
                         } else {
@@ -396,17 +411,41 @@ impl App {
                     },
                 );
                 ui.label(
-                    egui::RichText::new(if self.phase == Phase::Streaming {
-                        "In diretta"
+                    egui::RichText::new(self.i18n.t(if self.phase == Phase::Streaming {
+                        "Live"
                     } else {
-                        "Non collegato"
-                    })
+                        "Not connected"
+                    }))
                     .color(theme::ON_SURFACE_VARIANT)
-                    .size(13.0),
+                    .size(15.0),
                 );
             });
         });
-        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.label("Language:");
+            let current = i18n::LANGUAGES
+                .iter()
+                .find(|(code, _)| *code == self.i18n.code)
+                .map(|(_, name)| *name)
+                .unwrap_or("English");
+            egui::ComboBox::from_id_salt("language")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (code, name) in i18n::LANGUAGES {
+                        if ui
+                            .selectable_label(self.i18n.code == *code, *name)
+                            .clicked()
+                        {
+                            self.i18n.select(code);
+                        }
+                    }
+                });
+            if self.i18n.downloading {
+                ui.spinner();
+                ui.label("Downloading translation…");
+            }
+        });
+        ui.add_space(10.0);
         match self.section {
             Section::Obs => {
                 theme::card(ui, |ui| {
@@ -416,36 +455,54 @@ impl App {
                             .size(18.0),
                     );
                     ui.add_space(6.0);
-                    ui.label("1. Installa il plugin Camera Link (incluso nell'installer).");
-                    ui.label("2. Tieni Camera Link aperto e collegato al telefono.");
-                    ui.label("3. In OBS: Sorgenti → + → Camera Link.");
+                    ui.label("1. Download and install the plugin with the button below.");
+                    ui.label("2. Keep Camera Link open and connected to the phone.");
+                    ui.label("3. In OBS: Sources → + → Camera Link.");
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "Il programma desktop possiede la connessione USB e passa i frame al plugin su socket locale: app e OBS non si contendono il telefono.",
+                            "The desktop app owns the USB connection and passes frames to the plugin over a local socket: app and OBS never fight over the phone.",
                         )
                         .color(theme::ON_SURFACE_VARIANT),
                     );
+                    ui.add_space(10.0);
+                    if self.obs_rx.is_some() {
+                        ui.spinner();
+                        ui.label("Downloading OBS plugin…");
+                    } else if theme::filled_button(ui, self.i18n.t("Download & install OBS plugin"))
+                        .clicked()
+                    {
+                        self.download_obs_plugin();
+                    }
+                    if let Some(status) = &self.obs_status {
+                        ui.add_space(6.0);
+                        ui.label(status);
+                    }
                 });
                 return;
             }
             Section::Updates => {
                 theme::card(ui, |ui| {
-                    ui.label(egui::RichText::new("Aggiornamenti").strong().size(18.0));
+                    ui.label(
+                        egui::RichText::new(self.i18n.t("Updates"))
+                            .strong()
+                            .size(18.0),
+                    );
                     ui.add_space(6.0);
                     ui.label(format!(
-                        "Versione installata: {}",
+                        "{}: {}",
+                        self.i18n.t("Installed version"),
                         env!("CARGO_PKG_VERSION")
                     ));
                     ui.label(
                         egui::RichText::new(
-                            "Gli aggiornamenti arrivano dalle release GitHub: l'installer viene scaricato e il suo SHA-256 verificato prima di poterlo aprire.",
+                            "Updates come from GitHub releases: the installer is downloaded and its SHA-256 verified before it can be opened.",
                         )
                         .color(theme::ON_SURFACE_VARIANT),
                     );
                     if self.update.is_none() {
                         ui.add_space(6.0);
-                        ui.label("Nessun aggiornamento disponibile al momento.");
+                        ui.label(self.i18n.t("No update available right now."));
                     }
                 });
                 if self.update.is_none() {
@@ -454,9 +511,13 @@ impl App {
             }
             Section::Preview if self.phase != Phase::Streaming => {
                 theme::card(ui, |ui| {
-                    ui.label(egui::RichText::new("Anteprima").strong().size(18.0));
+                    ui.label(
+                        egui::RichText::new(self.i18n.t("Preview"))
+                            .strong()
+                            .size(18.0),
+                    );
                     ui.add_space(6.0);
-                    ui.label("Collega il telefono dalla sezione Dispositivi e avvia la trasmissione: l'anteprima apparirà qui.");
+                    ui.label("Connect the phone from the Devices section and start streaming: the preview will appear here.");
                 });
                 return;
             }
@@ -618,11 +679,11 @@ impl App {
                                 .size(22.0)
                                 .strong(),
                         );
-                        ui.label(egui::RichText::new(title).strong().size(15.0).color(theme::ON_SURFACE));
+                        ui.label(egui::RichText::new(self.i18n.t(title)).strong().size(17.0).color(theme::ON_SURFACE));
                         ui.label(
-                            egui::RichText::new(body)
+                            egui::RichText::new(self.i18n.t(body))
                                 .color(theme::ON_SURFACE_VARIANT)
-                                .size(13.0),
+                                .size(15.5),
                         );
                     });
                 }
@@ -630,10 +691,10 @@ impl App {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-                if theme::filled_button(ui, "Scan for phone").clicked() {
+                if theme::filled_button(ui, self.i18n.t("Scan for phone")).clicked() {
                     self.scan();
                 }
-                if ui.button("Use ADB fallback instead").clicked() {
+                if ui.button(self.i18n.t("Use ADB fallback instead")).clicked() {
                     if adb::adb_available() {
                         self.connect_adb();
                     } else {
@@ -670,8 +731,13 @@ impl App {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::filled_button(ui, "Connect").clicked() {
+                        if theme::filled_button(ui, self.i18n.t("Connect")).clicked() {
                             self.connect_aoa(candidate.clone());
+                        }
+                        if candidate.needs_driver_setup
+                            && ui.button(self.i18n.t("Install Windows driver")).clicked()
+                        {
+                            self.install_windows_driver(candidate.vid, candidate.pid);
                         }
                     });
                 });
@@ -728,4 +794,186 @@ fn spawn_obs_republisher() -> std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpS
         }
     });
     clients
+}
+
+fn install_driver(vid_hex: &str, pid_hex: &str) -> i32 {
+    #[cfg(target_os = "windows")]
+    {
+        let vid = u16::from_str_radix(vid_hex, 16).unwrap_or(0);
+        let pid = u16::from_str_radix(pid_hex, 16).unwrap_or(0);
+        // Also bind the accessory-mode identity the phone re-enumerates as.
+        let phone = wdi_rs::DriverInstaller::for_device(vid, pid).install();
+        let accessory = wdi_rs::DriverInstaller::for_device(0x18D1, 0x2D00).install();
+        let accessory_adb = wdi_rs::DriverInstaller::for_device(0x18D1, 0x2D01).install();
+        if phone.is_ok() && accessory.is_ok() && accessory_adb.is_ok() {
+            0
+        } else {
+            1
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (vid_hex, pid_hex);
+        1
+    }
+}
+
+impl App {
+    fn install_windows_driver(&mut self, vid: u16, pid: u16) {
+        #[cfg(target_os = "windows")]
+        {
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let script = format!(
+                        "Start-Process -FilePath '{}' -ArgumentList '--install-driver {:04x} {:04x}' -Verb RunAs -Wait",
+                        exe.display(),
+                        vid,
+                        pid
+                    );
+                    match std::process::Command::new("powershell")
+                        .args(["-NoProfile", "-Command", &script])
+                        .spawn()
+                    {
+                        Ok(_) => {
+                            self.status = "Approve the Windows administrator prompt to install \
+                                           the WinUSB driver, then reconnect the cable and scan again."
+                                .into();
+                            self.error = None;
+                        }
+                        Err(e) => self.error = Some(format!("Could not start driver setup: {e}")),
+                    }
+                }
+                Err(e) => self.error = Some(format!("Could not locate Camera Link: {e}")),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (vid, pid);
+            self.error = Some("Driver setup is only needed on Windows.".into());
+        }
+    }
+
+    fn download_obs_plugin(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.obs_rx = Some(rx);
+        self.obs_status = None;
+        std::thread::spawn(move || {
+            let _ = tx.send(download_and_install_obs_plugin());
+        });
+    }
+
+    fn poll_obs_plugin(&mut self) {
+        if let Some(rx) = &self.obs_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.obs_rx = None;
+                self.obs_status = Some(match result {
+                    Ok(message) => message,
+                    Err(e) => format!("OBS plugin install failed: {e}"),
+                });
+            }
+        }
+    }
+}
+
+fn obs_plugin_asset() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "camera-link-obs-windows-x64.dll"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "camera-link-obs-macos-arm64.dylib"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "camera-link-obs-linux-x64.so"
+    }
+}
+
+fn obs_plugin_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|appdata| {
+            std::path::PathBuf::from(appdata)
+                .join("obs-studio")
+                .join("plugins")
+                .join("camera-link")
+                .join("bin")
+                .join("64bit")
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| {
+            std::path::PathBuf::from(home).join(
+                "Library/Application Support/obs-studio/plugins/camera-link.plugin/Contents/MacOS",
+            )
+        })
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::env::var_os("HOME").map(|home| {
+            std::path::PathBuf::from(home).join(".config/obs-studio/plugins/camera-link/bin/64bit")
+        })
+    }
+}
+
+fn download_and_install_obs_plugin() -> Result<String, String> {
+    let asset = obs_plugin_asset();
+    let release: serde_json::Value =
+        ureq::get("https://api.github.com/repos/frafol/camera-link/releases/latest")
+            .set("User-Agent", "camera-link")
+            .timeout(std::time::Duration::from_secs(20))
+            .call()
+            .map_err(|e| e.to_string())?
+            .into_json()
+            .map_err(|e| e.to_string())?;
+    let assets = release["assets"].as_array().ok_or("no release assets")?;
+    let find = |name: &str| {
+        assets
+            .iter()
+            .find(|a| a["name"].as_str() == Some(name))
+            .and_then(|a| a["browser_download_url"].as_str())
+            .map(str::to_string)
+    };
+    let plugin_url = find(asset).ok_or_else(|| {
+        format!("{asset} is not in the latest release yet; update Camera Link first")
+    })?;
+    let sums_url = find("SHA256SUMS.txt").ok_or("SHA256SUMS.txt missing from release")?;
+    let sums = ureq::get(&sums_url)
+        .timeout(std::time::Duration::from_secs(20))
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    let expected = sums
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == asset).then(|| hash.to_lowercase())
+        })
+        .ok_or("plugin checksum not listed in SHA256SUMS.txt")?;
+    let mut bytes = Vec::new();
+    ureq::get(&plugin_url)
+        .timeout(std::time::Duration::from_secs(60))
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    use sha2::Digest;
+    let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+    if actual != expected {
+        return Err("SHA-256 mismatch: downloaded plugin discarded".into());
+    }
+    let dir = obs_plugin_dir().ok_or("could not locate the OBS plugin folder")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(asset);
+    std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "OBS plugin installed and SHA-256 verified: {}. Restart OBS, then add Sources → + → Camera Link.",
+        target.display()
+    ))
 }
