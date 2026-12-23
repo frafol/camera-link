@@ -19,7 +19,7 @@ openh264 = "0.6"
 [package.metadata.packager]
 product-name = "Camera Link"
 identifier = "it.frafol.camera-link"
-category = "Photography"
+category = "Utility"
 authors = ["Francesco"]
 publisher = "frafol"
 homepage = "https://github.com/frafol/camera-link"

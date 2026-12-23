@@ -618,7 +618,7 @@ impl App {
                                 .size(22.0)
                                 .strong(),
                         );
-                        ui.label(egui::RichText::new(title).strong().size(15.0));
+                        ui.label(egui::RichText::new(title).strong().size(15.0).color(theme::ON_SURFACE));
                         ui.label(
                             egui::RichText::new(body)
                                 .color(theme::ON_SURFACE_VARIANT)

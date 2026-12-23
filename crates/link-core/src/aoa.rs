@@ -125,7 +125,11 @@ fn send_string<T: UsbContext>(
             &data,
             Duration::from_millis(500),
         )
-        .map_err(|e| format!("AOA SEND_STRING {index} failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "Windows is blocking the accessory handshake ({e}). The phone is bound to                  the MTP driver instead of WinUSB: run the one-time driver setup, then                  reconnect the cable. (AOA SEND_STRING {index})"
+            )
+        })?;
     Ok(())
 }
 
