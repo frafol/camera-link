@@ -54,10 +54,16 @@ jobs:
         run: cargo build --release -p camera-link-app
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
+      - name: Prepare executable AppRun
+        if: runner.os == 'Linux'
+        run: |
+          app_run="$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
+          mkdir -p "$(dirname "$app_run")"
+          curl -fL https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 -o "$app_run"
+          chmod 0755 "$app_run"
       - name: Package installer
         shell: bash
         run: |
-          umask 022
           cargo packager --release --formats ${{ matrix.formats }} -p camera-link-app
       - name: Build OBS plugin
         continue-on-error: ${{ matrix.label == 'macos-arm64' }}
