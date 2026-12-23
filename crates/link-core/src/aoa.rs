@@ -15,6 +15,9 @@ use rusb::{
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// Bytes read from the phone during the current AOA session (diagnostics).
+pub static RX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub const GOOGLE_VID: u16 = 0x18D1;
 
 /// USB vendor IDs of common Android manufacturers (Motorola, Samsung,
@@ -486,6 +489,7 @@ fn run(
     });
 
     let mut decoder = MessageDecoder::new();
+    RX_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut buffer = vec![0u8; 64 * 1024];
     // Reconnecting while the phone is already transmitting can start reading
     // in the middle of a message: skip until a read begins on a header.
@@ -495,16 +499,24 @@ fn run(
         loop {
             match control.try_recv() {
                 Ok(packet) => {
-                    if handle
-                        .write_bulk(
-                            endpoints.write,
-                            &encode_message(&packet),
-                            Duration::from_secs(2),
-                        )
-                        .is_err()
-                    {
-                        let _ = events.send(LinkEvent::Disconnected("USB write failed".into()));
-                        return Ok(());
+                    match handle.write_bulk(
+                        endpoints.write,
+                        &encode_message(&packet),
+                        Duration::from_secs(2),
+                    ) {
+                        Ok(_) => {}
+                        // A busy phone may not read in time: losing one control
+                        // packet is no reason to drop the video.
+                        Err(rusb::Error::Timeout) => {
+                            crate::log("control packet timed out");
+                        }
+                        Err(error) => {
+                            crate::log(&format!("USB write failed: {error}"));
+                            let _ = events.send(LinkEvent::Disconnected(format!(
+                                "USB write failed: {error}"
+                            )));
+                            return Ok(());
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
@@ -513,6 +525,12 @@ fn run(
         }
         match handle.read_bulk(endpoints.read, &mut buffer, Duration::from_millis(250)) {
             Ok(read) if read > 0 => {
+                if RX_BYTES.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    crate::log(&format!(
+                        "first USB read: {read} bytes, starts {:02x?}",
+                        &buffer[..read.min(8)]
+                    ));
+                }
                 if !synced {
                     if !starts_message(&buffer[..read]) {
                         if Instant::now() > sync_deadline {

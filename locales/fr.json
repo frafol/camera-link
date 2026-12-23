@@ -111,5 +111,6 @@
   "Platform-tools download failed: {}": "Échec du téléchargement de platform-tools : {}",
   "Platform-tools archive invalid: {}": "Archive platform-tools invalide : {}",
   "Platform-tools extract failed: {}": "Échec de l'extraction de platform-tools : {}",
-  "ADB not found after platform-tools download": "ADB introuvable après le téléchargement de platform-tools"
+  "ADB not found after platform-tools download": "ADB introuvable après le téléchargement de platform-tools",
+  "USB data {} KB | video config: {} | frames received {} | decode errors {}": "Données USB {} Ko | configuration vidéo : {} | images reçues {} | erreurs de décodage {}"
 }

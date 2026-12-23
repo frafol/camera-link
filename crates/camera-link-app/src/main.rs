@@ -124,6 +124,8 @@ struct App {
     frame_size: (u32, u32),
     stream_fps: u8,
     frames_decoded: u64,
+    frames_received: u64,
+    decode_errors: u64,
     fps_window_start: Instant,
     fps_window_frames: u64,
     measured_fps: f32,
@@ -172,6 +174,8 @@ impl App {
             frame_size: (0, 0),
             stream_fps: 0,
             frames_decoded: 0,
+            frames_received: 0,
+            decode_errors: 0,
             fps_window_start: Instant::now(),
             fps_window_frames: 0,
             measured_fps: 0.0,
@@ -332,6 +336,8 @@ impl App {
         self.frame_size = (0, 0);
         self.stream_fps = 0;
         self.frames_decoded = 0;
+        self.frames_received = 0;
+        self.decode_errors = 0;
         self.fps_window_frames = 0;
         self.fps_window_start = Instant::now();
         self.measured_fps = 0.0;
@@ -385,10 +391,14 @@ impl App {
                     self.on_packet(ctx, packet, Some(index) == last_packet)
                 }
                 LinkEvent::Disconnected(reason) => {
-                    self.reset_session(reason, None);
+                    link_core::log(&format!("disconnected: {reason}"));
+                    // Shown as an error too: otherwise the preview just falls
+                    // back to its empty state with no visible explanation.
+                    self.reset_session(reason.clone(), Some(reason));
                     return;
                 }
                 LinkEvent::Error(error) => {
+                    link_core::log(&format!("session error: {error}"));
                     self.reset_session(
                         self.i18n
                             .t("Connection failed. Check the phone prompt and USB cable, then retry.")
@@ -438,8 +448,13 @@ impl App {
                 self.stream_fps = fps;
                 self.sps_pps = sps_pps;
                 self.decoder = Decoder::new().ok();
+                link_core::log(&format!("video config {width}x{height}@{fps}"));
             }
             Packet::Frame { key, data, .. } => {
+                self.frames_received += 1;
+                if self.frames_received == 1 {
+                    link_core::log(&format!("first frame: key={key} bytes={}", data.len()));
+                }
                 let Some(decoder) = &mut self.decoder else {
                     return;
                 };
@@ -448,7 +463,14 @@ impl App {
                     annexb.extend_from_slice(&self.sps_pps);
                 }
                 annexb.extend_from_slice(&data);
-                if let Ok(Some(yuv)) = decoder.decode(&annexb) {
+                let decoded = decoder.decode(&annexb);
+                if let Err(error) = &decoded {
+                    self.decode_errors += 1;
+                    if self.decode_errors == 1 {
+                        link_core::log(&format!("decode error: {error}"));
+                    }
+                }
+                if let Ok(Some(yuv)) = decoded {
                     // Decode every frame (deltas depend on them) but only
                     // convert/upload the newest one in this batch.
                     if !upload_texture {
@@ -1217,6 +1239,16 @@ impl App {
             } else {
                 theme::card(ui, |ui| {
                     ui.label(self.i18n.t("Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission."));
+                    let kb = aoa::RX_BYTES.load(std::sync::atomic::Ordering::Relaxed) / 1024;
+                    let config = if self.frame_size.0 > 0 { "OK" } else { "-" };
+                    ui.label(
+                        self.i18n
+                            .t("USB data {} KB | video config: {} | frames received {} | decode errors {}")
+                            .replacen("{}", &kb.to_string(), 1)
+                            .replacen("{}", config, 1)
+                            .replacen("{}", &self.frames_received.to_string(), 1)
+                            .replacen("{}", &self.decode_errors.to_string(), 1),
+                    );
                 });
             }
             ui.horizontal_wrapped(|ui| {
