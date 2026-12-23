@@ -204,6 +204,7 @@ const ICON_PNG_BASE64: &str = concat!(
 
 fn main() {
     let icon = Path::new("icons/icon.png");
+    let ico = Path::new("icons/icon.ico");
     if let Some(parent) = icon.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -211,7 +212,40 @@ fn main() {
         if let Ok(mut file) = std::fs::File::create(icon) {
             let _ = file.write_all(&bytes);
         }
+        if let Ok(mut file) = std::fs::File::create(ico) {
+            let ico_bytes = wrap_png_as_ico(&bytes);
+            let _ = file.write_all(&ico_bytes);
+        }
     }
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("icons/icon.ico");
+        if let Err(err) = res.compile() {
+            println!("cargo:warning=Could not embed Windows icon resource: {err}");
+        }
+    }
+}
+
+/// Wraps a PNG image inside a single-entry Windows `.ico` container.
+fn wrap_png_as_ico(png: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(22 + png.len());
+    // ICONDIR: reserved=0, type=1 (ICO), count=1
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    // ICONDIRENTRY: width=0 (256+), height=0 (256+), colors=0, reserved=0,
+    // planes=1, bpp=32, size, offset=22
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    out.extend_from_slice(&22u32.to_le_bytes());
+    out.extend_from_slice(png);
+    out
 }
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, ()> {

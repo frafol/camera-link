@@ -48,11 +48,36 @@ pub struct UsbCandidate {
     pub needs_driver_setup: bool,
 }
 
+/// Creates a libusb context, preferring the UsbDk backend on Windows when
+/// installed so phones can be accessed without replacing MTP/ADB drivers.
+fn create_context() -> Result<(Context, bool), String> {
+    let context = Context::new().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        let res = unsafe {
+            rusb::ffi::libusb_set_option(
+                context.as_raw(),
+                rusb::ffi::constants::LIBUSB_OPTION_USE_USBDK,
+            )
+        };
+        return Ok((context, res == rusb::ffi::constants::LIBUSB_SUCCESS));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok((context, false))
+    }
+}
+
+/// Returns true when the UsbDk filter driver backend is active on Windows.
+pub fn is_usbdk_available() -> bool {
+    create_context().map(|(_, usbdk)| usbdk).unwrap_or(false)
+}
+
 /// Lists USB devices that could be an Android phone: already in accessory
 /// mode, or answering the AOA GET_PROTOCOL request. Probing sends a single
 /// vendor control transfer; non-Android devices simply do not answer it.
 pub fn scan() -> Result<Vec<UsbCandidate>, String> {
-    let context = Context::new().map_err(|e| e.to_string())?;
+    let (context, usbdk_active) = create_context()?;
     let mut candidates = Vec::new();
     for device in context.devices().map_err(|e| e.to_string())?.iter() {
         let descriptor = match device.device_descriptor() {
@@ -66,10 +91,9 @@ pub fn scan() -> Result<Vec<UsbCandidate>, String> {
         // Only probe known Android vendors: sending vendor requests to every
         // hub/HID/storage device on the bus is noise at best.
         let aoa_capable = already_accessory || (known_android && probe_aoa(&device).is_some());
-        // On Windows the phone is usually bound to the MTP driver, so opening
-        // it for the probe fails even though it is right there. Still list
-        // known Android vendors so the UI can explain the driver step instead
-        // of claiming no phone exists.
+        // On Windows without UsbDk the phone is usually bound to the MTP driver,
+        // so opening it for the probe fails even though it is right there. Still
+        // list known Android vendors so clicking Connect can install UsbDk first.
         if !aoa_capable && !known_android {
             continue;
         }
@@ -86,11 +110,9 @@ pub fn scan() -> Result<Vec<UsbCandidate>, String> {
             already_accessory,
             name,
             needs_driver_setup: if already_accessory {
-                // Accessory mode is a second Windows device: it needs its own
-                // WinUSB binding, so verify the interface can be claimed.
                 !accessory_claimable(&device)
             } else {
-                cfg!(target_os = "windows") && !aoa_capable
+                cfg!(target_os = "windows") && !usbdk_active && !aoa_capable
             },
         });
     }
@@ -114,7 +136,7 @@ fn aoa_error(context: &str, error: rusb::Error) -> String {
         rusb::Error::NotFound => {
             #[cfg(target_os = "windows")]
             {
-                format!("{context}: no WinUSB-bound interface answered (Entity not found). Install the WinUSB driver once from the device card, then reconnect the cable.")
+                format!("{context}: USB device could not be opened (Entity not found). Make sure the UsbDk driver is installed and reconnect the cable.")
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -187,6 +209,25 @@ fn start_accessory_mode<T: UsbContext>(device: &Device<T>) -> Result<(), String>
     let handle = device
         .open()
         .map_err(|e| aoa_error("cannot open phone", e))?;
+    // AOA 1.0 requires GET_PROTOCOL (51) before SEND_STRING/START on some
+    // Android devices to initialize the accessory state machine.
+    let mut proto = [0u8; 2];
+    let read = handle
+        .read_control(
+            rusb::request_type(Direction::In, RequestType::Vendor, Recipient::Device),
+            51,
+            0,
+            0,
+            &mut proto,
+            Duration::from_millis(500),
+        )
+        .map_err(|e| aoa_error("AOA GET_PROTOCOL failed", e))?;
+    if read != 2 || u16::from_le_bytes(proto) < 1 {
+        return Err(
+            "this phone does not support Android Open Accessory mode. Use the ADB fallback instead."
+                .into(),
+        );
+    }
     for (index, value) in [MANUFACTURER, MODEL, DESCRIPTION, VERSION, URI, SERIAL]
         .iter()
         .enumerate()
@@ -263,16 +304,25 @@ fn run(
     events: &mpsc::Sender<LinkEvent>,
     control: &mpsc::Receiver<Packet>,
 ) -> Result<(), String> {
-    let context = Context::new().map_err(|e| e.to_string())?;
+    let (context, _) = create_context()?;
     if !candidate.already_accessory {
-        let device = find_device(&context, candidate.bus, candidate.address)
-            .ok_or("phone disappeared before accessory switch")?;
+        let device = find_device(
+            &context,
+            candidate.bus,
+            candidate.address,
+            candidate.vid,
+            candidate.pid,
+        )
+        .ok_or("phone disappeared before accessory switch")?;
         start_accessory_mode(&device)?;
+        drop(device);
+        // Give the phone a moment to detach and re-enumerate in accessory mode.
+        std::thread::sleep(Duration::from_millis(400));
     }
 
     // The phone re-enumerates as 18d1:2d00/2d01; poll for it.
     let mut accessory = None;
-    for _ in 0..50 {
+    for _ in 0..60 {
         for device in context.devices().map_err(|e| e.to_string())?.iter() {
             if let Ok(d) = device.device_descriptor() {
                 if d.vendor_id() == GOOGLE_VID
@@ -291,7 +341,7 @@ fn run(
     let device = accessory.ok_or_else(|| {
         #[cfg(target_os = "windows")]
         {
-            "phone did not enter accessory mode. On Windows this usually means the one-time WinUSB driver binding is still missing; use the ADB fallback or run the driver setup.".to_string()
+            "phone did not enter accessory mode. Make sure the phone is unlocked and try again, or use the ADB fallback.".to_string()
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -299,27 +349,59 @@ fn run(
         }
     })?;
     let endpoints = bulk_endpoints(&device)?;
-    let handle = device
-        .open()
-        .map_err(|e| aoa_error("cannot open accessory", e))?;
-    // Linux/macOS: detach kernel drivers (MTP etc.) holding the interface.
-    let _ = handle.set_auto_detach_kernel_driver(true);
-    handle
-        .claim_interface(endpoints.interface)
-        .map_err(|e| aoa_error("cannot claim accessory interface", e))?;
+    // On Windows, PnP/UsbDk can take a few hundred milliseconds after the new
+    // 18d1:2d00/2d01 device node appears before open/claim succeeds.
+    let handle = {
+        let mut last_err = None;
+        let mut opened = None;
+        for _ in 0..15 {
+            match device.open() {
+                Ok(h) => {
+                    let _ = h.set_auto_detach_kernel_driver(true);
+                    match h.claim_interface(endpoints.interface) {
+                        Ok(()) => {
+                            opened = Some(h);
+                            break;
+                        }
+                        Err(
+                            e @ (rusb::Error::NotFound | rusb::Error::Access | rusb::Error::Busy),
+                        ) => {
+                            last_err = Some(("cannot claim accessory interface", e));
+                        }
+                        Err(e) => return Err(aoa_error("cannot claim accessory interface", e)),
+                    }
+                }
+                Err(e @ (rusb::Error::NotFound | rusb::Error::Access | rusb::Error::Busy)) => {
+                    last_err = Some(("cannot open accessory", e));
+                }
+                Err(e) => return Err(aoa_error("cannot open accessory", e)),
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        match opened {
+            Some(h) => h,
+            None => {
+                let (ctx_msg, err) =
+                    last_err.unwrap_or(("cannot open accessory", rusb::Error::NotFound));
+                return Err(aoa_error(ctx_msg, err));
+            }
+        }
+    };
 
     let hello = encode_message(&Packet::Hello(format!(
         "{{\"app\":\"camera-link\",\"version\":\"{}\"}}",
         env!("CARGO_PKG_VERSION")
     )));
     // The Android app may not have opened the accessory stream yet (first
-    // connection waits on the user's prompt). Retry Hello for ~30 s instead
-    // of failing the whole connection after one 2 s write.
+    // connection waits on the user's prompt). Retry Hello until the user
+    // approves the prompt or disconnects.
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         match handle.write_bulk(endpoints.write, &hello, Duration::from_millis(500)) {
             Ok(_) => break,
-            Err(rusb::Error::Timeout) | Err(rusb::Error::Io) if Instant::now() < deadline => {
+            Err(rusb::Error::Timeout) | Err(rusb::Error::Io) | Err(rusb::Error::Pipe)
+                if Instant::now() < deadline =>
+            {
                 // The phone only opens the accessory stream once LIVE is
                 // started in USB (Camera Link) mode; until then bulk writes
                 // stall or fail with I/O errors. Clear any endpoint halt
@@ -390,10 +472,24 @@ fn run(
     }
 }
 
-fn find_device(context: &Context, bus: u8, address: u8) -> Option<Device<Context>> {
-    context
-        .devices()
-        .ok()?
+fn find_device(
+    context: &Context,
+    bus: u8,
+    address: u8,
+    vid: u16,
+    pid: u16,
+) -> Option<Device<Context>> {
+    let devices = context.devices().ok()?;
+    let mut list = devices.iter().collect::<Vec<_>>();
+    if let Some(exact) = list
         .iter()
         .find(|d| d.bus_number() == bus && d.address() == address)
+    {
+        return Some(exact.clone());
+    }
+    list.drain(..).find(|d| {
+        d.device_descriptor()
+            .map(|desc| desc.vendor_id() == vid && desc.product_id() == pid)
+            .unwrap_or(false)
+    })
 }

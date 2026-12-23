@@ -21,5 +21,10 @@
   "Installed version": "Versione installata",
   "No update available right now.": "Nessun aggiornamento disponibile al momento.",
   "Connect your phone with a USB cable, then scan.": "Collega il telefono con un cavo USB, poi cerca.",
-  "Settings": "Impostazioni"
+  "Settings": "Impostazioni",
+  "Working…": "Operazione in corso…",
+  "Installing driver…": "Installazione driver…",
+  "Accessory mode": "Modalità accessorio",
+  "Auto-driver on connect": "Driver automatico al collegamento",
+  "Ready": "Pronto"
 }

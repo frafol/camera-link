@@ -20,16 +20,15 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
-    // Elevated helper mode: install the WinUSB driver for one device, then exit.
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() == 4 && args[1] == "--install-driver" {
-        std::process::exit(install_driver(&args[2], &args[3]));
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Camera Link")
+        .with_inner_size([1120.0, 780.0])
+        .with_min_inner_size([640.0, 500.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icons/icon.png")) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Camera Link")
-            .with_inner_size([1120.0, 780.0])
-            .with_min_inner_size([640.0, 500.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -93,6 +92,7 @@ struct App {
     driver_waiting: bool,
     driver_waiting_since: Option<Instant>,
     driver_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    pending_connect: Option<UsbCandidate>,
     scan_rx: Option<std::sync::mpsc::Receiver<Result<Vec<UsbCandidate>, String>>>,
     connect_rx: Option<std::sync::mpsc::Receiver<Result<LinkSession, String>>>,
     preview_fullscreen: bool,
@@ -136,6 +136,7 @@ impl App {
             driver_waiting: false,
             driver_waiting_since: None,
             driver_rx: None,
+            pending_connect: None,
             scan_rx: None,
             connect_rx: None,
             preview_fullscreen: false,
@@ -514,8 +515,12 @@ impl eframe::App for App {
         if self.phase == Phase::Streaming
             || self.phase == Phase::Connecting
             || self.phase == Phase::Scanning
+            || self.driver_waiting
         {
-            ctx.request_repaint(); // preview must not be capped at ~12 fps
+            ctx.request_repaint(); // smooth animations and 60fps preview
+        } else {
+            // Gentle ambient animation in idle state without spinning CPU.
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
         if self.preview_fullscreen {
@@ -584,66 +589,120 @@ impl eframe::App for App {
 
 impl App {
     fn content(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        // Top navigation, Epic-launcher inspired: dark bar, pill tabs.
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("CAMERA LINK")
-                    .strong()
-                    .size(17.0)
-                    .color(theme::ON_SURFACE),
-            );
-            ui.add_space(18.0);
-            for (section, label) in [
-                (Section::Devices, "Devices"),
-                (Section::Preview, "Preview"),
-                (Section::Obs, "OBS"),
-                (Section::Updates, "Updates"),
-                (Section::Settings, "Settings"),
-            ] {
-                let active = self.section == section;
-                let button = egui::Button::new(
-                    egui::RichText::new(self.i18n.t(label))
-                        .size(16.5)
-                        .color(if active {
-                            theme::ON_SURFACE
+        let time = ctx.input(|i| i.time) as f32;
+        // Top navigation bar with lens mark, animated pill tabs, and live status badge.
+        egui::Frame::new()
+            .fill(theme::SURFACE_CONTAINER)
+            .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+            .corner_radius(egui::CornerRadius::same(18))
+            .inner_margin(egui::Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (mark, _) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                    ui.painter().circle_stroke(
+                        mark.center(),
+                        9.0,
+                        egui::Stroke::new(2.0, theme::PRIMARY),
+                    );
+                    ui.painter()
+                        .circle_filled(mark.center(), 4.0, theme::PRIMARY);
+                    ui.label(
+                        egui::RichText::new("CAMERA LINK")
+                            .strong()
+                            .size(16.5)
+                            .color(theme::ON_SURFACE),
+                    );
+                    ui.add_space(14.0);
+                    for (section, label) in [
+                        (Section::Devices, "Devices"),
+                        (Section::Preview, "Preview"),
+                        (Section::Obs, "OBS"),
+                        (Section::Updates, "Updates"),
+                        (Section::Settings, "Settings"),
+                    ] {
+                        let active = self.section == section;
+                        let anim =
+                            ctx.animate_bool_responsive(egui::Id::new(("nav-tab", label)), active);
+                        let bg = theme::SURFACE_CONTAINER_HIGH.gamma_multiply(anim);
+                        let text_color = if active {
+                            theme::PRIMARY
                         } else {
                             theme::ON_SURFACE_VARIANT
+                        };
+                        let button = egui::Button::new(
+                            egui::RichText::new(self.i18n.t(label))
+                                .size(15.5)
+                                .color(text_color)
+                                .strong(),
+                        )
+                        .fill(bg)
+                        .stroke(if active {
+                            egui::Stroke::new(1.0, theme::PRIMARY.gamma_multiply(0.35 * anim))
+                        } else {
+                            egui::Stroke::NONE
                         })
-                        .strong(),
-                )
-                .fill(if active {
-                    egui::Color32::from_rgb(0x2A, 0x2A, 0x33)
-                } else {
-                    egui::Color32::TRANSPARENT
-                })
-                .corner_radius(egui::CornerRadius::same(10));
-                if ui.add(button).clicked() {
-                    self.section = section;
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                ui.painter().circle_filled(
-                    dot.center(),
-                    5.0,
-                    if self.phase == Phase::Streaming {
-                        egui::Color32::from_rgb(0x2E, 0xCC, 0x71)
-                    } else {
-                        theme::OUTLINE
-                    },
-                );
-                ui.label(
-                    egui::RichText::new(self.i18n.t(if self.phase == Phase::Streaming {
-                        "Live"
-                    } else {
-                        "Not connected"
-                    }))
-                    .color(theme::ON_SURFACE_VARIANT)
-                    .size(15.0),
-                );
+                        .corner_radius(egui::CornerRadius::same(12));
+                        if ui.add(button).clicked() {
+                            self.section = section;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let streaming = self.phase == Phase::Streaming;
+                        let busy = self.phase == Phase::Scanning
+                            || self.phase == Phase::Connecting
+                            || self.driver_waiting;
+                        let (dot_color, pill_bg, status_label) = if streaming {
+                            (theme::SUCCESS, theme::SUCCESS_CONTAINER, "Live")
+                        } else if busy {
+                            (theme::WARNING, theme::SURFACE_CONTAINER_HIGH, "Working…")
+                        } else {
+                            (
+                                theme::OUTLINE,
+                                theme::SURFACE_CONTAINER_HIGH,
+                                "Not connected",
+                            )
+                        };
+                        egui::Frame::new()
+                            .fill(pill_bg)
+                            .corner_radius(egui::CornerRadius::same(99))
+                            .inner_margin(egui::Margin::symmetric(12, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        egui::vec2(10.0, 10.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let pulse = if streaming || busy {
+                                        (time * 3.5).sin() * 0.5 + 0.5
+                                    } else {
+                                        0.0
+                                    };
+                                    if streaming || busy {
+                                        ui.painter().circle_filled(
+                                            dot.center(),
+                                            5.0 + pulse * 3.0,
+                                            dot_color.gamma_multiply(0.28),
+                                        );
+                                    }
+                                    ui.painter().circle_filled(dot.center(), 4.2, dot_color);
+                                    ui.label(
+                                        egui::RichText::new(self.i18n.t(status_label))
+                                            .color(if streaming {
+                                                theme::SUCCESS
+                                            } else {
+                                                theme::ON_SURFACE_VARIANT
+                                            })
+                                            .strong()
+                                            .size(14.0),
+                                    );
+                                });
+                            });
+                    });
+                });
             });
-        });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         match self.section {
             Section::Obs => {
                 theme::card(ui, |ui| {
@@ -836,46 +895,81 @@ impl App {
             }
             _ => {}
         }
-        // Hero: tonal gradient circles + wordmark, animated while scanning.
+        // Hero: layered lens mark + orbiting/breathing rings + wordmark.
         let (hero, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 132.0),
+            egui::vec2(ui.available_width(), 138.0),
             egui::Sense::hover(),
         );
         let painter = ui.painter_at(hero);
-        painter.rect_filled(hero, 28.0, theme::SURFACE_CONTAINER);
-        let time = ctx.input(|i| i.time) as f32;
-        let scanning = self.phase == Phase::Scanning || self.phase == Phase::Connecting;
-        if scanning {
-            ctx.request_repaint();
-        }
+        painter.rect_filled(hero, 26.0, theme::SURFACE_CONTAINER);
+        painter.rect_stroke(
+            hero,
+            26.0,
+            egui::Stroke::new(1.0, theme::OUTLINE_VARIANT),
+            egui::StrokeKind::Inside,
+        );
+        let active_anim =
+            self.phase == Phase::Scanning || self.phase == Phase::Connecting || self.driver_waiting;
+        let streaming = self.phase == Phase::Streaming;
         let center = egui::pos2(hero.left() + 76.0, hero.center().y);
+        // Soft radial ambient glow behind the lens mark.
+        let glow_color = if streaming {
+            theme::SUCCESS
+        } else {
+            theme::PRIMARY
+        };
+        let glow_alpha = if active_anim {
+            0.09 + 0.05 * (time * 3.0).sin()
+        } else if streaming {
+            0.12
+        } else {
+            0.05 + 0.02 * (time * 1.2).sin()
+        };
+        painter.circle_filled(center, 56.0, glow_color.gamma_multiply(glow_alpha));
         for (i, color) in [
             theme::PRIMARY,
             egui::Color32::from_rgb(0xD0, 0xBC, 0xFF),
-            egui::Color32::from_rgb(0x80, 0xE6, 0xA2),
+            theme::SUCCESS,
         ]
         .iter()
         .enumerate()
         {
-            let pulse = if scanning {
-                (time * 2.2 + i as f32 * 0.7).sin() * 0.5 + 0.5
-            } else {
-                0.35
-            };
+            let speed = if active_anim { 3.2 } else { 1.1 };
+            let amp = if active_anim { 5.0 } else { 1.8 };
+            let pulse = (time * speed + i as f32 * 0.85).sin() * 0.5 + 0.5;
+            let base_alpha = if active_anim { 0.38 } else { 0.22 };
             painter.circle_stroke(
                 center,
-                22.0 + i as f32 * 13.0 + pulse * 4.0,
-                egui::Stroke::new(3.0_f32, color.gamma_multiply(0.35 + pulse * 0.65)),
+                22.0 + i as f32 * 13.0 + pulse * amp,
+                egui::Stroke::new(
+                    if active_anim { 2.8 } else { 2.0 },
+                    color.gamma_multiply(base_alpha + pulse * 0.55),
+                ),
             );
         }
-        painter.circle_filled(center, 13.0, theme::PRIMARY);
+        // Rotating orbital highlight when scanning, connecting, or installing driver.
+        if active_anim {
+            let angle = time * 3.8;
+            let orbit_r = 35.0;
+            let dot_pos = center + egui::vec2(angle.cos() * orbit_r, angle.sin() * orbit_r);
+            painter.circle_filled(dot_pos, 4.0, theme::PRIMARY);
+        }
+        painter.circle_filled(
+            center,
+            13.5,
+            if streaming {
+                theme::SUCCESS
+            } else {
+                theme::PRIMARY
+            },
+        );
         painter.circle_filled(center, 6.0, theme::ON_PRIMARY);
         let narrow = hero.width() < 640.0;
         painter.text(
-            egui::pos2(hero.left() + 150.0, hero.center().y - 22.0),
+            egui::pos2(hero.left() + 150.0, hero.center().y - 20.0),
             egui::Align2::LEFT_CENTER,
             "Camera Link",
-            egui::FontId::proportional(if narrow { 30.0 } else { 36.0 }),
+            egui::FontId::proportional(if narrow { 29.0 } else { 35.0 }),
             theme::ON_SURFACE,
         );
         painter.text(
@@ -884,36 +978,76 @@ impl App {
             if narrow {
                 "USB live view"
             } else {
-                "USB live view · no debugging · no tethering"
+                "USB live view · plug & play · no tethering"
             },
-            egui::FontId::proportional(16.5),
+            egui::FontId::proportional(15.5),
             theme::ON_SURFACE_VARIANT,
         );
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        ui.horizontal_wrapped(|ui| {
-            let streaming = self.phase == Phase::Streaming;
-            // Animated status dot: pulses while connecting/streaming.
-            let pulse = ctx.animate_value_with_time(
-                egui::Id::new("status-pulse"),
-                if streaming { 1.0 } else { 0.35 },
-                0.45,
-            );
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-            ui.painter().circle_filled(
-                rect.center(),
-                5.0 + pulse * 2.0,
-                if streaming {
-                    theme::PRIMARY
-                } else {
-                    theme::OUTLINE
-                },
-            );
-            ui.label(&self.status);
-        });
+        // Status banner with animated activity indicator when working.
+        egui::Frame::new()
+            .fill(theme::SURFACE_CONTAINER)
+            .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+            .corner_radius(egui::CornerRadius::same(14))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let busy = self.phase == Phase::Scanning
+                        || self.phase == Phase::Connecting
+                        || self.driver_waiting;
+                    let pulse = ctx.animate_value_with_time(
+                        egui::Id::new("status-pulse"),
+                        if streaming {
+                            1.0
+                        } else if busy {
+                            0.75
+                        } else {
+                            0.35
+                        },
+                        0.35,
+                    );
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    let dot_color = if streaming {
+                        theme::SUCCESS
+                    } else if busy {
+                        theme::WARNING
+                    } else {
+                        theme::OUTLINE
+                    };
+                    ui.painter()
+                        .circle_filled(rect.center(), 4.5 + pulse * 1.8, dot_color);
+                    ui.label(egui::RichText::new(&self.status).size(15.5));
+                });
+                if self.phase == Phase::Scanning
+                    || self.phase == Phase::Connecting
+                    || self.driver_waiting
+                {
+                    ui.add_space(6.0);
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 4.0),
+                        egui::Sense::hover(),
+                    );
+                    let bp = ui.painter();
+                    bp.rect_filled(bar_rect, 2.0, theme::SURFACE_CONTAINER_HIGH);
+                    let seg_w = (bar_rect.width() * 0.28).max(40.0);
+                    let t = (time * 0.9) % 1.0;
+                    let x0 = bar_rect.left() - seg_w + t * (bar_rect.width() + seg_w);
+                    let active_rect = egui::Rect::from_min_max(
+                        egui::pos2(x0.max(bar_rect.left()), bar_rect.top()),
+                        egui::pos2((x0 + seg_w).min(bar_rect.right()), bar_rect.bottom()),
+                    );
+                    if active_rect.width() > 0.0 {
+                        bp.rect_filled(active_rect, 2.0, theme::PRIMARY);
+                    }
+                }
+            });
         if let Some(error) = &self.error {
+            ui.add_space(8.0);
             egui::Frame::new()
-                .fill(egui::Color32::from_rgb(0x35, 0x1C, 0x1D))
+                .fill(theme::ERROR_CONTAINER)
+                .stroke(egui::Stroke::new(1.0, theme::ERROR.gamma_multiply(0.45)))
                 .corner_radius(egui::CornerRadius::same(14))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
@@ -928,7 +1062,7 @@ impl App {
                     });
                 });
         }
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         if self.phase == Phase::Streaming && self.section == Section::Preview {
             if let Some(texture) = &self.texture {
@@ -1018,35 +1152,30 @@ impl App {
         }
 
         let compact = ui.available_width() < 760.0;
+        let steps = [
+            ("1", "Connect the cable",
+             "Plug the phone into this computer. USB debugging stays off; the phone will ask to allow the Camera Link accessory."),
+            ("2", "Start LIVE on the phone",
+             "Open Camera, choose LIVE, then USB (Camera Link). Follow the tutorial on the phone."),
+            ("3", "Watch here or in OBS",
+             "Add the Camera Link source in OBS, or keep this window open for the preview."),
+        ];
         if compact {
-            let steps = [
-                    ("1", "Connect the cable",
-                     "Plug the phone into this computer. USB debugging stays off; the phone will ask to allow the Camera Link accessory."),
-                    ("2", "Start LIVE on the phone",
-                     "Open Camera, choose LIVE, then USB (Camera Link). Follow the tutorial on the phone."),
-                    ("3", "Watch here or in OBS",
-                     "Add the Camera Link source in OBS, or keep this window open for the preview."),
-                ];
             for (number, title, body) in steps {
                 theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(number)
-                                .color(theme::PRIMARY)
-                                .size(22.0)
-                                .strong(),
-                        );
+                        theme::step_badge(ui, number);
                         ui.vertical(|ui| {
                             ui.label(
                                 egui::RichText::new(self.i18n.t(title))
                                     .strong()
-                                    .size(17.0)
+                                    .size(16.5)
                                     .color(theme::ON_SURFACE),
                             );
                             ui.label(
                                 egui::RichText::new(self.i18n.t(body))
                                     .color(theme::ON_SURFACE_VARIANT)
-                                    .size(15.0),
+                                    .size(14.5),
                             );
                         });
                     });
@@ -1054,24 +1183,26 @@ impl App {
             }
         } else {
             ui.columns(3, |columns| {
-                let steps = [
-                    ("1", "Connect the cable",
-                     "Plug the phone into this computer. USB debugging stays off; the phone will ask to allow the Camera Link accessory."),
-                    ("2", "Start LIVE on the phone",
-                     "Open Camera, choose LIVE, then USB (Camera Link). Follow the tutorial on the phone."),
-                    ("3", "Watch here or in OBS",
-                     "Add the Camera Link source in OBS, or keep this window open for the preview."),
-                ];
                 for (column, (number, title, body)) in columns.iter_mut().zip(steps) {
                     theme::card(column, |ui| {
-                        ui.label(egui::RichText::new(number).color(theme::PRIMARY).size(22.0).strong());
-                        ui.label(egui::RichText::new(self.i18n.t(title)).strong().size(17.0).color(theme::ON_SURFACE));
-                        ui.label(egui::RichText::new(self.i18n.t(body)).color(theme::ON_SURFACE_VARIANT).size(15.0));
+                        theme::step_badge(ui, number);
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(self.i18n.t(title))
+                                .strong()
+                                .size(16.5)
+                                .color(theme::ON_SURFACE),
+                        );
+                        ui.label(
+                            egui::RichText::new(self.i18n.t(body))
+                                .color(theme::ON_SURFACE_VARIANT)
+                                .size(14.5),
+                        );
                     });
                 }
             });
         }
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         ui.horizontal_wrapped(|ui| {
             let scan_label = if self.phase == Phase::Scanning {
@@ -1083,15 +1214,17 @@ impl App {
                 .add_enabled(
                     self.phase != Phase::Scanning
                         && self.phase != Phase::Connecting
-                        && self.phase != Phase::Streaming,
+                        && self.phase != Phase::Streaming
+                        && !self.driver_waiting,
                     egui::Button::new(
                         egui::RichText::new(self.i18n.t(scan_label))
                             .strong()
                             .color(theme::ON_PRIMARY),
                     )
                     .fill(theme::PRIMARY)
+                    .stroke(egui::Stroke::NONE)
                     .corner_radius(egui::CornerRadius::same(20))
-                    .min_size(egui::vec2(160.0, 44.0)),
+                    .min_size(egui::vec2(168.0, 44.0)),
                 )
                 .clicked()
             {
@@ -1101,8 +1234,17 @@ impl App {
                 .add_enabled(
                     self.phase != Phase::Connecting
                         && self.phase != Phase::Streaming
+                        && !self.driver_waiting
                         && self.adb_rx.is_none(),
-                    egui::Button::new(self.i18n.t("Use ADB fallback instead")),
+                    egui::Button::new(
+                        egui::RichText::new(self.i18n.t("Use ADB fallback instead"))
+                            .color(theme::ON_SURFACE)
+                            .size(15.5),
+                    )
+                    .fill(theme::SURFACE_CONTAINER_HIGH)
+                    .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                    .corner_radius(egui::CornerRadius::same(20))
+                    .min_size(egui::vec2(0.0, 44.0)),
                 )
                 .clicked()
             {
@@ -1120,15 +1262,20 @@ impl App {
                 });
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         if self.candidates.is_empty() && self.phase != Phase::Scanning {
             theme::card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("USB").size(22.0).color(theme::PRIMARY).strong());
+                    theme::badge(ui, "USB", theme::PRIMARY_CONTAINER, theme::PRIMARY);
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("No phone detected yet").strong());
-                        ui.label(egui::RichText::new("Unlock the phone, use a USB data cable, then scan again. If Windows cannot access the accessory interface, install the WinUSB driver once.").color(theme::ON_SURFACE_VARIANT));
+                        ui.label(
+                            egui::RichText::new(
+                                "Unlock the phone, use a USB data cable, then scan again.",
+                            )
+                            .color(theme::ON_SURFACE_VARIANT),
+                        );
                     });
                 });
             });
@@ -1137,51 +1284,65 @@ impl App {
         for candidate in candidates {
             theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    theme::badge(ui, "USB", theme::PRIMARY_CONTAINER, theme::PRIMARY);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&candidate.name).strong());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{:04x}:{:04x}{}",
-                                candidate.vid,
-                                candidate.pid,
-                                if candidate.already_accessory {
-                                    " · accessory mode"
-                                } else if candidate.needs_driver_setup {
-                                    " · driver setup may be needed (Windows WinUSB)"
-                                } else {
-                                    ""
-                                }
-                            ))
-                            .color(theme::ON_SURFACE_VARIANT)
-                            .small(),
-                        );
+                        ui.label(egui::RichText::new(&candidate.name).strong().size(16.5));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:04x}:{:04x}",
+                                    candidate.vid, candidate.pid
+                                ))
+                                .color(theme::ON_SURFACE_VARIANT)
+                                .small(),
+                            );
+                            if candidate.already_accessory {
+                                theme::badge(
+                                    ui,
+                                    "Accessory mode",
+                                    theme::SUCCESS_CONTAINER,
+                                    theme::SUCCESS,
+                                );
+                            } else if candidate.needs_driver_setup && cfg!(target_os = "windows") {
+                                theme::badge(
+                                    ui,
+                                    "Auto-driver on connect",
+                                    theme::SURFACE_CONTAINER_HIGH,
+                                    theme::WARNING,
+                                );
+                            } else {
+                                theme::badge(ui, "Ready", theme::SUCCESS_CONTAINER, theme::SUCCESS);
+                            }
+                        });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let connect_label = if self.driver_waiting {
+                            "Installing driver…"
+                        } else {
+                            "Connect"
+                        };
                         if ui
                             .add_enabled(
-                                self.phase != Phase::Connecting && self.phase != Phase::Streaming,
+                                self.phase != Phase::Connecting
+                                    && self.phase != Phase::Streaming
+                                    && !self.driver_waiting,
                                 egui::Button::new(
-                                    egui::RichText::new(self.i18n.t("Connect"))
+                                    egui::RichText::new(self.i18n.t(connect_label))
                                         .strong()
                                         .color(theme::ON_PRIMARY),
                                 )
                                 .fill(theme::PRIMARY)
-                                .corner_radius(egui::CornerRadius::same(20)),
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(20))
+                                .min_size(egui::vec2(120.0, 40.0)),
                             )
                             .clicked()
                         {
-                            self.connect_aoa(candidate.clone());
-                        }
-                        if candidate.needs_driver_setup
-                            && cfg!(target_os = "windows")
-                            && ui
-                                .add_enabled(
-                                    !self.driver_waiting,
-                                    egui::Button::new(self.i18n.t("Install Windows driver")),
-                                )
-                                .clicked()
-                        {
-                            self.install_windows_driver(candidate.vid, candidate.pid);
+                            if candidate.needs_driver_setup && cfg!(target_os = "windows") {
+                                self.install_windows_driver_and_connect(candidate.clone());
+                            } else {
+                                self.connect_aoa(candidate.clone());
+                            }
                         }
                     });
                 });
@@ -1316,134 +1477,91 @@ fn spawn_obs_republisher() -> ObsRepublisherHandles {
     (republisher, keyframe_requested, bind_error)
 }
 
-/// Zadig 2.9 from the official pbatard/libwdi v1.5.1 release. GitHub does
-/// not publish a digest for this asset (the API field is null), so the
-/// SHA-256 is pinned here: computed from the official asset on 2026-12-23
-/// (5,334,088 bytes). The file is verified against this pin before every
-/// elevated launch, cached or freshly downloaded alike.
-const ZADIG_URL: &str = "https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe";
-const ZADIG_SHA256: &str = "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b";
+/// Official Red Hat / Daynix UsbDk 1.0.22 x64 MSI installer. UsbDk is a signed
+/// Windows USB filter driver that lets libusb talk to Android phones (both in
+/// normal mode and after AOA re-enumeration) silently without replacing MTP or
+/// ADB drivers. SHA-256 pinned from the official GitHub release asset.
+const USBDK_MSI_URL: &str =
+    "https://github.com/daynix/UsbDk/releases/download/v1.00-22/UsbDk_1.0.22_x64.msi";
+const USBDK_MSI_SHA256: &str = "91f6f695e1e13c656024e6d3b55620bf08d8835ef05ee0496935ba6bb62466a5";
 
-fn zadig_verified(bytes: &[u8]) -> bool {
+fn usbdk_verified(bytes: &[u8]) -> bool {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(bytes)) == ZADIG_SHA256
+    format!("{:x}", sha2::Sha256::digest(bytes)) == USBDK_MSI_SHA256
 }
 
-fn install_driver(vid_hex: &str, pid_hex: &str) -> i32 {
-    // This helper runs elevated. It only ever launches Zadig bytes whose
-    // SHA-256 matches the pinned digest above.
-    let _ = (vid_hex, pid_hex);
-    let path = std::env::temp_dir().join("zadig-2.9.exe");
-    let result = (|| -> Result<std::path::PathBuf, String> {
-        if let Ok(cached) = std::fs::read(&path) {
-            if zadig_verified(&cached) {
-                return Ok(path.clone());
-            }
-        }
+fn download_and_install_usbdk() -> Result<(), String> {
+    let path = std::env::temp_dir().join("UsbDk_1.0.22_x64.msi");
+    let cached_ok = std::fs::read(&path)
+        .map(|b| usbdk_verified(&b))
+        .unwrap_or(false);
+    if !cached_ok {
         let mut bytes = Vec::new();
-        ureq::get(ZADIG_URL)
+        ureq::get(USBDK_MSI_URL)
             .set("User-Agent", "Camera-Link-DriverSetup")
             .timeout(Duration::from_secs(60))
             .call()
-            .map_err(|error| format!("Zadig download failed: {error}"))?
+            .map_err(|error| format!("UsbDk driver download failed: {error}"))?
             .into_reader()
-            .take(128 * 1024 * 1024 + 1)
+            .take(64 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
-        if bytes.is_empty() || bytes.len() > 128 * 1024 * 1024 {
-            return Err("Zadig installer size is invalid".into());
+        if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
+            return Err("UsbDk installer size is invalid".into());
         }
-        if !zadig_verified(&bytes) {
-            return Err("Zadig SHA-256 mismatch against the pinned digest; discarded".into());
+        if !usbdk_verified(&bytes) {
+            return Err("UsbDk SHA-256 mismatch against the pinned digest; discarded".into());
         }
-        let temporary = path.with_extension("exe.download");
+        let temporary = path.with_extension("msi.download");
         std::fs::write(&temporary, &bytes).map_err(|error| error.to_string())?;
         let _ = std::fs::remove_file(&path);
         std::fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
-        Ok(path.clone())
-    })();
+    }
 
-    let (ok, report) = match result {
-        Ok(zadig) => {
-            // Re-verify the exact file about to run elevated.
-            let verified = std::fs::read(&zadig)
-                .map(|b| zadig_verified(&b))
-                .unwrap_or(false);
-            if !verified {
-                (
-                    false,
-                    "Zadig cache failed SHA-256 verification; refusing to run it".to_string(),
-                )
-            } else {
-                match std::process::Command::new(&zadig).spawn() {
-                    Ok(_) => (
-                        true,
-                        "Zadig opened after SHA-256 verification. In Zadig open Options > List All Devices first (phones with a driver are hidden otherwise), select the phone/accessory, choose WinUSB, click Replace/Install Driver, then reconnect the cable.".to_string(),
-                    ),
-                    Err(error) => (false, format!("could not launch verified Zadig: {error}")),
-                }
-            }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let path_escaped = path.display().to_string().replace('\'', "''");
+        let script = format!(
+            "Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','\"{path_escaped}\"','/qn','/norestart' -Verb RunAs -Wait -PassThru | ForEach-Object {{ exit $_.ExitCode }}"
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .map_err(|e| format!("Could not start silent driver installer: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err("Administrator prompt was cancelled or UsbDk installation failed. Click Connect to retry.".into())
         }
-        Err(error) => (false, error),
-    };
-    let _ = std::fs::write(
-        driver_result_path(),
-        format!("{}\n{report}", if ok { "ok" } else { "error" }),
-    );
-    if ok {
-        0
-    } else {
-        1
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Driver setup is only needed on Windows.".into())
     }
 }
 
 impl App {
-    fn install_windows_driver(&mut self, vid: u16, pid: u16) {
+    fn install_windows_driver_and_connect(&mut self, candidate: UsbCandidate) {
         #[cfg(target_os = "windows")]
         {
-            match std::env::current_exe() {
-                Ok(exe) => {
-                    // Escape single quotes for the PowerShell string literal.
-                    let exe_escaped = exe.display().to_string().replace('\'', "''");
-                    let script = format!(
-                        "Start-Process -FilePath '{exe_escaped}' -ArgumentList '--install-driver {vid:04x} {pid:04x}' -Verb RunAs -Wait"
-                    );
-                    let _ = std::fs::remove_file(driver_result_path());
-                    self.driver_waiting = true;
-                    self.driver_waiting_since = Some(Instant::now());
-                    self.error = None;
-                    self.status = "Approve the Windows administrator prompt to install \
-                                   the WinUSB driver, then reconnect the cable and scan again."
-                        .into();
-                    // Wait on a thread so a cancelled UAC prompt (non-zero
-                    // PowerShell exit, no result file) is reported instead
-                    // of leaving driver_waiting set forever.
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    self.driver_rx = Some(rx);
-                    std::thread::spawn(move || {
-                        use std::os::windows::process::CommandExt;
-                        let result = std::process::Command::new("powershell")
-                            .args(["-NoProfile", "-Command", &script])
-                            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                            .output()
-                            .map_err(|e| format!("Could not start driver setup: {e}"))
-                            .and_then(|output| {
-                                if output.status.success() {
-                                    Ok(())
-                                } else {
-                                    Err("Administrator prompt was cancelled or driver setup failed. Click Install Windows driver to retry.".to_string())
-                                }
-                            });
-                        let _ = tx.send(result);
-                    });
-                }
-                Err(e) => self.error = Some(format!("Could not locate Camera Link: {e}")),
-            }
+            self.pending_connect = Some(candidate);
+            self.driver_waiting = true;
+            self.driver_waiting_since = Some(Instant::now());
+            self.error = None;
+            self.status =
+                "Downloading & installing USB driver (UsbDk) silently… Approve the Windows prompt if asked."
+                    .into();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.driver_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(download_and_install_usbdk());
+            });
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (vid, pid);
-            self.error = Some("Driver setup is only needed on Windows.".into());
+            self.connect_aoa(candidate);
         }
     }
 
@@ -1584,10 +1702,6 @@ fn download_and_install_obs_plugin() -> Result<String, String> {
     ))
 }
 
-fn driver_result_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("camera-link-driver-result.txt")
-}
-
 fn download_platform_tools() -> Result<std::path::PathBuf, String> {
     let (url, exe) = if cfg!(target_os = "windows") {
         (
@@ -1636,36 +1750,32 @@ impl App {
         if !self.driver_waiting {
             return;
         }
-        // Result file from the elevated helper wins when present.
-        if let Ok(text) = std::fs::read_to_string(driver_result_path()) {
-            self.driver_waiting = false;
-            self.driver_waiting_since = None;
-            self.driver_rx = None;
-            let _ = std::fs::remove_file(driver_result_path());
-            if text.starts_with("ok") {
-                self.error = None;
-                self.status =
-                    "Driver tool ready. After installing WinUSB in Zadig, reconnect the cable and scan again.".into();
-                self.scan();
-            } else {
-                self.error = Some(format!(
-                    "Driver installation did not complete:\n{}",
-                    text.lines().skip(1).collect::<Vec<_>>().join("\n")
-                ));
-            }
-            return;
-        }
         if let Some(rx) = &self.driver_rx {
             match rx.try_recv() {
                 Ok(Ok(())) => {
-                    // Helper exited; give the result file a brief grace
-                    // period, handled by the timeout below.
+                    self.driver_waiting = false;
+                    self.driver_waiting_since = None;
                     self.driver_rx = None;
+                    self.error = None;
+                    for c in &mut self.candidates {
+                        c.needs_driver_setup = false;
+                    }
+                    if let Some(mut candidate) = self.pending_connect.take() {
+                        candidate.needs_driver_setup = false;
+                        self.status =
+                            format!("USB driver ready. Connecting to {}…", candidate.name);
+                        self.connect_aoa(candidate);
+                    } else {
+                        self.status = "USB driver ready. Click Connect to start.".into();
+                        self.scan();
+                    }
+                    return;
                 }
                 Ok(Err(error)) => {
                     self.driver_waiting = false;
                     self.driver_waiting_since = None;
                     self.driver_rx = None;
+                    self.pending_connect = None;
                     self.error = Some(error);
                     return;
                 }
@@ -1673,6 +1783,7 @@ impl App {
                     self.driver_waiting = false;
                     self.driver_waiting_since = None;
                     self.driver_rx = None;
+                    self.pending_connect = None;
                     self.error = Some("Driver setup stopped unexpectedly.".into());
                     return;
                 }
@@ -1686,10 +1797,9 @@ impl App {
             self.driver_waiting = false;
             self.driver_waiting_since = None;
             self.driver_rx = None;
-            self.error = Some(
-                "Driver setup timed out after 5 minutes. Click Install Windows driver to retry."
-                    .into(),
-            );
+            self.pending_connect = None;
+            self.error =
+                Some("Driver setup timed out after 5 minutes. Click Connect to retry.".into());
         }
     }
 

@@ -21,6 +21,9 @@ sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [package.metadata.packager]
 product-name = "Camera Link"
 identifier = "it.frafol.camera-link"
@@ -28,7 +31,7 @@ category = "Utility"
 authors = ["Francesco"]
 publisher = "frafol"
 homepage = "https://github.com/frafol/camera-link"
-icons = ["icons/icon.png"]
+icons = ["icons/icon.png", "icons/icon.ico"]
 description = "Plug-and-play USB live view for the Camera app"
 long-description = "Connect your phone with a USB cable and see its camera on this computer, in the app or in OBS. No USB debugging and no tethering: Android Open Accessory transport with an ADB fallback."
 
