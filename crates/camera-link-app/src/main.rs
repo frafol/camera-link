@@ -41,12 +41,26 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new(cc.egui_ctx.clone())))
+            // Captured now so the tray can restore the native window
+            // while egui's update loop is not running (hidden window).
+            let native_window = native_window_handle(cc);
+            Ok(Box::new(App::new(cc.egui_ctx.clone(), native_window)))
         }),
     );
     match result {
         Ok(()) => terminate_process(),
         error => error,
+    }
+}
+
+/// Platform window handle as an integer (HWND on Windows), for the
+/// tray restore path. None on platforms where egui viewport commands
+/// are enough.
+fn native_window_handle(cc: &eframe::CreationContext<'_>) -> Option<usize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as usize),
+        _ => None,
     }
 }
 
@@ -148,20 +162,28 @@ struct App {
     keep_in_tray: bool,
     /// Window currently hidden in the tray.
     hidden: bool,
-    /// Real exit requested from the tray menu.
-    quitting: bool,
+    /// Shared with the tray handler, which clears it when restoring
+    /// the window from outside the UI loop.
+    hidden_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     preview_visible_sent: bool,
-    tray_lang: String,
+    /// i18n generation the tray menu labels were last built from.
+    tray_labels_generation: u64,
+    /// Encoder quality sent to the phone for the announced format.
+    quality: stream::StreamQuality,
     ctx: egui::Context,
 }
 
 impl App {
-    fn new(ctx: egui::Context) -> Self {
+    fn new(ctx: egui::Context, native_window: Option<usize>) -> Self {
         let i18n = i18n::I18n::new();
+        let hidden_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tray = match tray::Tray::new(
             ctx.clone(),
             i18n.t("Open Camera Link"),
             i18n.t("Quit Camera Link"),
+            native_window,
+            std::sync::Arc::clone(&hidden_flag),
+            terminate_process,
         ) {
             Ok(tray) => Some(tray),
             Err(error) => {
@@ -189,7 +211,10 @@ impl App {
             verified_installer: None,
             obs: stream::spawn_obs_republisher(),
             update_error: None,
-            tray_lang: i18n.code.clone(),
+            tray_labels_generation: i18n.generation,
+            quality: stream::StreamQuality::from_config(
+                config::get_string("stream_quality").as_deref(),
+            ),
             i18n,
             obs_status: None,
             obs_rx: None,
@@ -201,7 +226,7 @@ impl App {
             tray,
             keep_in_tray: config::keep_in_tray(),
             hidden: false,
-            quitting: false,
+            hidden_flag,
             preview_visible_sent: false,
             ctx,
         }
@@ -279,6 +304,7 @@ impl App {
                         session,
                         &self.obs,
                         self.audio_enabled,
+                        self.quality,
                         self.ctx.clone(),
                     ));
                 }
@@ -397,9 +423,13 @@ impl App {
     }
 
     fn poll_tray(&mut self, ctx: &egui::Context) {
-        // Refresh tray menu labels once a language download finished.
-        if self.tray_lang != self.i18n.code && !self.i18n.downloading {
-            self.tray_lang = self.i18n.code.clone();
+        // Refresh tray menu labels whenever the loaded strings change.
+        // The language code is set before its download finishes, so
+        // comparing codes (the old check) never fired and the menu
+        // stayed in English; the generation also covers the download
+        // landing and cache loads.
+        if self.tray_labels_generation != self.i18n.generation {
+            self.tray_labels_generation = self.i18n.generation;
             if let Some(tray) = &self.tray {
                 tray.set_labels(
                     self.i18n.t("Open Camera Link"),
@@ -407,20 +437,25 @@ impl App {
                 );
             }
         }
-        let action = self.tray.as_ref().and_then(|tray| tray.poll());
-        match action {
-            Some(tray::TrayAction::Show) => {
-                self.hidden = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                link_core::log("window restored from system tray");
+        // The tray handler already restored/quit from outside the UI
+        // loop; this only resyncs app state.
+        if !self.hidden_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            self.hidden = false;
+        }
+        let actions = self
+            .tray
+            .as_ref()
+            .map(|tray| tray.drain())
+            .unwrap_or_default();
+        for action in actions {
+            match action {
+                tray::TrayAction::Show => {
+                    self.hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    link_core::log("window restored from system tray");
+                }
             }
-            Some(tray::TrayAction::Quit) => {
-                self.quitting = true;
-                link_core::log("quit from system tray");
-                terminate_process();
-            }
-            None => {}
         }
     }
 
@@ -515,7 +550,7 @@ impl eframe::App for App {
         ctx.set_theme(egui::Theme::Dark);
         self.poll_tray(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.keep_in_tray && self.tray.is_some() && !self.quitting {
+            if self.keep_in_tray && self.tray.is_some() {
                 // Hide to the system tray instead of quitting: stream,
                 // OBS feed and audio keep running, preview decode pauses
                 // (poll_session sees `hidden`). Quit lives in the tray
@@ -523,6 +558,8 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.hidden = true;
+                self.hidden_flag
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 link_core::log("window hidden to system tray");
             } else {
                 arm_exit_watchdog();
@@ -958,6 +995,53 @@ impl App {
                         .size(15.0),
                     );
                     ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(self.i18n.t("Stream quality")).size(16.5));
+                        let current = match self.quality {
+                            stream::StreamQuality::Saver => "Data saver",
+                            stream::StreamQuality::Balanced => "Balanced (recommended)",
+                            stream::StreamQuality::High => "High",
+                        };
+                        egui::ComboBox::from_id_salt("stream-quality")
+                            .selected_text(egui::RichText::new(self.i18n.t(current)).size(16.5))
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for (quality, label) in [
+                                    (stream::StreamQuality::Saver, "Data saver"),
+                                    (stream::StreamQuality::Balanced, "Balanced (recommended)"),
+                                    (stream::StreamQuality::High, "High"),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            self.quality == quality,
+                                            egui::RichText::new(self.i18n.t(label)).size(16.5),
+                                        )
+                                        .clicked()
+                                        && self.quality != quality
+                                    {
+                                        self.quality = quality;
+                                        config::set(
+                                            "stream_quality",
+                                            serde_json::Value::String(
+                                                quality.as_config().to_string(),
+                                            ),
+                                        );
+                                        if let Some(stream) = &self.stream {
+                                            stream.set_quality(quality);
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(self.i18n.t(
+                            "Encoder bitrate sent to the phone for the current format. Balanced matches the recommended bitrate for the resolution and frame rate; High uses more USB bandwidth for a cleaner picture.",
+                        ))
+                        .color(theme::ON_SURFACE_VARIANT)
+                        .size(15.0),
+                    );
+                    ui.add_space(14.0);
                     let mut keep_in_tray = self.keep_in_tray;
                     if ui
                         .checkbox(
@@ -1192,7 +1276,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     self.i18n
-                        .t("{} | {} | {}x{} | target {} FPS | decoded {:.0} FPS | {} frames")
+                        .t("{} | {} | {}x{} | target {} FPS | received {:.0} FPS | preview {:.0} FPS | {} Mbps | {} frames")
                         .replacen("{}", &self.device_name, 1)
                         .replacen(
                             "{}",
@@ -1203,8 +1287,14 @@ impl App {
                         .replacen("{}", &self.stats.frame_size.0.to_string(), 1)
                         .replacen("{}", &self.stats.frame_size.1.to_string(), 1)
                         .replacen("{}", &self.stats.stream_fps.to_string(), 1)
-                        .replacen("{:.0}", &format!("{:.0}", self.stats.measured_fps), 1)
-                        .replacen("{}", &self.stats.frames_decoded.to_string(), 1),
+                        .replacen("{:.0}", &format!("{:.0}", self.stats.received_fps), 1)
+                        .replacen("{:.0}", &format!("{:.0}", self.stats.preview_fps), 1)
+                        .replacen(
+                            "{}",
+                            &format!("{:.1}", self.stats.bitrate_bps / 1_000_000.0),
+                            1,
+                        )
+                        .replacen("{}", &self.stats.frames_received.to_string(), 1),
                 );
                 self.audio_toggle_button(ui);
                 if ui.button(self.i18n.t("Fullscreen")).clicked() {
@@ -1257,7 +1347,7 @@ impl App {
                                     .replacen("{}", &self.stats.frame_size.1.to_string(), 1)
                                     .replacen(
                                         "{:.0}",
-                                        &format!("{:.0}", self.stats.measured_fps),
+                                        &format!("{:.0}", self.stats.received_fps),
                                         1,
                                     ),
                             )

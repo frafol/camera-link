@@ -25,7 +25,7 @@
   "Waiting for video...": "Warte auf Video...",
   "Go to devices": "Zu den Geräten",
   "Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission.": "Verbunden - warte auf das erste Bild. Öffne auf dem Telefon LIVE und starte die USB-Übertragung.",
-  "{} | {} | {}x{} | target {} FPS | decoded {:.0} FPS | {} frames": "{} | {} | {}x{} | Ziel {} FPS | dekodiert {:.0} FPS | {} Bilder",
+  "{} | {} | {}x{} | target {} FPS | received {:.0} FPS | preview {:.0} FPS | {} Mbps | {} frames": "{} | {} | {}x{} | Ziel {} FPS | empfangen {:.0} FPS | Vorschau {:.0} FPS | {} Mbps | {} Bilder",
   "Fullscreen": "Vollbild",
   "Open video window": "Videofenster öffnen",
   "Disconnect": "Trennen",
@@ -98,5 +98,10 @@
   "Quit Camera Link": "Camera Link beenden",
   "Keep running in the system tray when the window is closed": "Beim Schließen des Fensters im System-Tray weiterlaufen",
   "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.": "Stream, OBS-Signal und Audio laufen im Hintergrund weiter. Rechtsklick auf das Tray-Symbol, um Camera Link wieder zu öffnen oder wirklich zu beenden.",
-  "System tray unavailable on this system: closing the window quits the app.": "System-Tray auf diesem System nicht verfügbar: Beim Schließen des Fensters wird die App beendet."
+  "System tray unavailable on this system: closing the window quits the app.": "System-Tray auf diesem System nicht verfügbar: Beim Schließen des Fensters wird die App beendet.",
+  "Stream quality": "Streamqualität",
+  "Data saver": "Datensparmodus",
+  "Balanced (recommended)": "Ausgewogen (empfohlen)",
+  "High": "Hoch",
+  "Encoder bitrate sent to the phone for the current format. Balanced matches the recommended bitrate for the resolution and frame rate; High uses more USB bandwidth for a cleaner picture.": "Encoder-Bitrate, die für das aktuelle Format an das Telefon gesendet wird. Ausgewogen entspricht der empfohlenen Bitrate für Auflösung und Bildrate; Hoch nutzt mehr USB-Bandbreite für ein saubereres Bild."
 }

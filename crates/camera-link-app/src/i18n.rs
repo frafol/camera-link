@@ -20,6 +20,11 @@ pub struct I18n {
     strings: HashMap<String, String>,
     rx: Option<Receiver<Result<HashMap<String, String>, String>>>,
     pub downloading: bool,
+    /// Bumped every time the loaded strings change (selection, cache
+    /// load, download landing). Consumers that cache translated text
+    /// outside the UI (the tray menu) refresh on generation change:
+    /// the language code alone is set before its strings arrive.
+    pub generation: u64,
 }
 
 fn saved_language() -> Option<String> {
@@ -41,6 +46,7 @@ impl I18n {
             strings: HashMap::new(),
             rx: None,
             downloading: false,
+            generation: 0,
         };
         if let Some(code) = saved_language() {
             if code != "en" {
@@ -62,6 +68,7 @@ impl I18n {
             strings: self.strings.clone(),
             rx: None,
             downloading: false,
+            generation: self.generation,
         }
     }
 
@@ -78,6 +85,7 @@ impl I18n {
         }
         self.code = code.to_string();
         self.strings.clear();
+        self.generation += 1;
         if code == "en" {
             return;
         }
@@ -123,6 +131,7 @@ impl I18n {
                     self.rx = None;
                     if let Ok(map) = result {
                         self.strings = map;
+                        self.generation += 1;
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {

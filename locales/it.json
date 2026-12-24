@@ -25,7 +25,7 @@
   "Waiting for video...": "In attesa del video...",
   "Go to devices": "Vai ai dispositivi",
   "Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission.": "Collegato - in attesa del primo fotogramma. Sul telefono, apri LIVE e avvia la trasmissione USB.",
-  "{} | {} | {}x{} | target {} FPS | decoded {:.0} FPS | {} frames": "{} | {} | {}x{} | obiettivo {} FPS | decodificati {:.0} FPS | {} fotogrammi",
+  "{} | {} | {}x{} | target {} FPS | received {:.0} FPS | preview {:.0} FPS | {} Mbps | {} frames": "{} | {} | {}x{} | obiettivo {} FPS | ricevuti {:.0} FPS | anteprima {:.0} FPS | {} Mbps | {} fotogrammi",
   "Fullscreen": "Schermo intero",
   "Open video window": "Apri finestra video",
   "Disconnect": "Scollega",
@@ -98,5 +98,10 @@
   "Quit Camera Link": "Chiudi Camera Link",
   "Keep running in the system tray when the window is closed": "Mantieni in esecuzione nella barra di sistema alla chiusura della finestra",
   "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.": "Trasmissione, feed OBS e audio continuano in background. Clic destro sull'icona nella barra per riaprire Camera Link o chiuderlo davvero.",
-  "System tray unavailable on this system: closing the window quits the app.": "Barra di sistema non disponibile su questo sistema: chiudendo la finestra l'app si chiude."
+  "System tray unavailable on this system: closing the window quits the app.": "Barra di sistema non disponibile su questo sistema: chiudendo la finestra l'app si chiude.",
+  "Stream quality": "Qualità stream",
+  "Data saver": "Risparmio dati",
+  "Balanced (recommended)": "Bilanciata (consigliata)",
+  "High": "Alta",
+  "Encoder bitrate sent to the phone for the current format. Balanced matches the recommended bitrate for the resolution and frame rate; High uses more USB bandwidth for a cleaner picture.": "Bitrate encoder inviato al telefono per il formato corrente. Bilanciata usa il bitrate consigliato per risoluzione e frame rate; Alta usa più banda USB per un'immagine più pulita."
 }

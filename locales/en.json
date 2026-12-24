@@ -25,7 +25,7 @@
   "Waiting for video...": "Waiting for video...",
   "Go to devices": "Go to devices",
   "Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission.": "Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission.",
-  "{} | {} | {}x{} | target {} FPS | decoded {:.0} FPS | {} frames": "{} | {} | {}x{} | target {} FPS | decoded {:.0} FPS | {} frames",
+  "{} | {} | {}x{} | target {} FPS | received {:.0} FPS | preview {:.0} FPS | {} Mbps | {} frames": "{} | {} | {}x{} | target {} FPS | received {:.0} FPS | preview {:.0} FPS | {} Mbps | {} frames",
   "Fullscreen": "Fullscreen",
   "Open video window": "Open video window",
   "Disconnect": "Disconnect",
@@ -98,5 +98,10 @@
   "Quit Camera Link": "Quit Camera Link",
   "Keep running in the system tray when the window is closed": "Keep running in the system tray when the window is closed",
   "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.": "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.",
-  "System tray unavailable on this system: closing the window quits the app.": "System tray unavailable on this system: closing the window quits the app."
+  "System tray unavailable on this system: closing the window quits the app.": "System tray unavailable on this system: closing the window quits the app.",
+  "Stream quality": "Stream quality",
+  "Data saver": "Data saver",
+  "Balanced (recommended)": "Balanced (recommended)",
+  "High": "High",
+  "Encoder bitrate sent to the phone for the current format. Balanced matches the recommended bitrate for the resolution and frame rate; High uses more USB bandwidth for a cleaner picture.": "Encoder bitrate sent to the phone for the current format. Balanced matches the recommended bitrate for the resolution and frame rate; High uses more USB bandwidth for a cleaner picture."
 }

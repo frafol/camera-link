@@ -51,6 +51,8 @@ pub struct FrameReceiver {
     decoder: MessageDecoder,
     h264: Option<Decoder>,
     sps_pps: Vec<u8>,
+    /// Reused Annex B buffer, so decoding does not allocate per frame.
+    annexb: Vec<u8>,
     audio_config: Option<(u32, u8)>,
 }
 
@@ -63,6 +65,7 @@ impl FrameReceiver {
             decoder: MessageDecoder::new(),
             h264: None,
             sps_pps: Vec::new(),
+            annexb: Vec::new(),
             audio_config: None,
         })
     }
@@ -131,25 +134,35 @@ impl FrameReceiver {
     }
 
     fn decode(&mut self, key: bool, pts_us: i64, data: &[u8]) -> Option<VideoFrame> {
-        let decoder = self.h264.as_mut()?;
-        let mut annexb = Vec::with_capacity(self.sps_pps.len() + data.len());
+        // Take the decoder out so the reused buffer can be borrowed
+        // while the decoded frame borrows the decoder.
+        let mut decoder = self.h264.take()?;
+        self.annexb.clear();
         if key {
-            annexb.extend_from_slice(&self.sps_pps);
+            self.annexb.extend_from_slice(&self.sps_pps);
         }
-        annexb.extend_from_slice(data);
-        let yuv = decoder.decode(&annexb).ok()??;
-        let (width, height) = yuv.dimensions();
-        let strides = yuv.strides();
-        Some(VideoFrame {
-            width: width as u32,
-            height: height as u32,
-            y: yuv.y().to_vec(),
-            u: yuv.u().to_vec(),
-            v: yuv.v().to_vec(),
-            strides: [strides.0 as u32, strides.1 as u32, strides.2 as u32],
-            pts_us,
-        })
+        self.annexb.extend_from_slice(data);
+        let decoded = decoder.decode(&self.annexb);
+        let frame = match decoded {
+            Ok(Some(yuv)) => {
+                let (width, height) = yuv.dimensions();
+                let strides = yuv.strides();
+                Some(VideoFrame {
+                    width: width as u32,
+                    height: height as u32,
+                    y: yuv.y().to_vec(),
+                    u: yuv.u().to_vec(),
+                    v: yuv.v().to_vec(),
+                    strides: [strides.0 as u32, strides.1 as u32, strides.2 as u32],
+                    pts_us,
+                })
+            }
+            _ => None,
+        };
+        self.h264 = Some(decoder);
+        frame
     }
+
 }
 
 #[cfg(feature = "obs")]

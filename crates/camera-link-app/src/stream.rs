@@ -1,27 +1,32 @@
-//! Dedicated stream worker thread.
+//! Dedicated stream worker threads.
 //!
-//! Everything per-frame used to run on the UI thread: OBS republishing,
-//! H.264 decode, YUV->RGB conversion and texture upload. At 4K60 the
-//! conversion alone measured ~9 ms/frame, so the UI (and with it packet
-//! draining) fell behind, the unbounded event queue grew, and both the
-//! app and the stream lagged.
+//! Two threads, deliberately separated:
+//!  - the forwarder owns the session: it republishes packets to OBS,
+//!    plays audio, counts the *received* stream rate and sends the
+//!    encoder bitrate for the announced format. It never decodes, so
+//!    preview work can never delay OBS, audio or packet draining.
+//!  - the preview decoder owns OpenH264: it decodes only while a
+//!    preview surface is visible and converts at up to the stream frame
+//!    rate (60 FPS included). Frames reach it through a small bounded
+//!    queue; when decode falls behind, excess *preview* frames are
+//!    dropped and the decoder resynchronises on the next keyframe
+//!    (requested immediately, throttled), while the stream itself and
+//!    the OBS feed keep running untouched.
 //!
-//! Now a worker thread owns the session: it forwards packets to OBS
-//! first (never blocked by preview work), plays audio, and decodes for
-//! the preview only when the preview is actually visible. Conversion is
-//! integer math, capped at 1920 px wide and 30 FPS, and the finished
-//! frame is handed to the UI through a one-slot mailbox: if the UI has
-//! not taken the previous frame, conversion is skipped instead of
-//! queueing. When the worker falls behind (batch of queued packets),
-//! preview decode is dropped until the next keyframe while OBS
-//! forwarding keeps running in real time.
+//! Before this split a single worker decoded on the forwarding path:
+//! a slow 4K decode backed the batch up, the "behind" handling then
+//! marked the preview *and every OBS client* as awaiting a keyframe,
+//! and the whole picture stalled until the next keyframe (the phone
+//! ignored keyframe requests, so that meant up to the 2 s GOP). The
+//! FPS counter also counted decoded preview frames, so a 60 FPS
+//! stream capped by the 30 FPS preview conversion read as ~33 FPS.
 
 use crate::audio::AudioPlayer;
 use link_core::{LinkEvent, LinkSession, TransportKind};
 use link_protocol::{encode_message, Packet};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,11 +40,86 @@ pub struct PreviewFrame {
 #[derive(Clone, Copy, Default)]
 pub struct Stats {
     pub frame_size: (u32, u32),
+    /// Target frame rate announced by the phone in the Config packet.
     pub stream_fps: u8,
     pub frames_received: u64,
+    /// Frames the preview decoder actually decoded.
     pub frames_decoded: u64,
+    /// Preview frames dropped because decode could not keep up. The
+    /// stream and OBS are unaffected by these.
+    pub preview_dropped: u64,
     pub decode_errors: u64,
-    pub measured_fps: f32,
+    /// Received stream frame rate, counted on arrival (not on decode).
+    pub received_fps: f32,
+    /// Converted preview frame rate shown on screen.
+    pub preview_fps: f32,
+    /// Received video bitrate in bits per second.
+    pub bitrate_bps: f32,
+}
+
+/// Encoder quality sent to the phone as `SetBitrate` for the announced
+/// format. The values mirror the phone's own bitrate options per
+/// resolution/frame rate, so Balanced is exactly the phone's
+/// recommended bitrate for the format.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum StreamQuality {
+    Saver,
+    #[default]
+    Balanced,
+    High,
+}
+
+impl StreamQuality {
+    pub fn from_config(value: Option<&str>) -> Self {
+        match value {
+            Some("saver") => Self::Saver,
+            Some("high") => Self::High,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn as_config(self) -> &'static str {
+        match self {
+            Self::Saver => "saver",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+
+    /// Bitrate for a format, by pixel count and frame rate (portrait
+    /// formats have the same pixel count as landscape ones).
+    pub fn bitrate_for(self, width: u32, height: u32, fps: u8) -> u32 {
+        let pixels = u64::from(width) * u64::from(height);
+        let high_frame_rate = fps >= 60;
+        // (saver, balanced, high), same table as the phone app.
+        let options = if pixels > 1920 * 1080 {
+            // 4K class.
+            if high_frame_rate {
+                (24_000_000, 36_000_000, 50_000_000)
+            } else {
+                (14_000_000, 24_000_000, 36_000_000)
+            }
+        } else if pixels > 1280 * 720 {
+            // 1080p class.
+            if high_frame_rate {
+                (10_000_000, 16_000_000, 24_000_000)
+            } else {
+                (6_000_000, 10_000_000, 16_000_000)
+            }
+        } else {
+            // 720p class and below.
+            if high_frame_rate {
+                (6_000_000, 9_000_000, 13_000_000)
+            } else {
+                (4_000_000, 6_000_000, 9_000_000)
+            }
+        };
+        match self {
+            Self::Saver => options.0,
+            Self::Balanced => options.1,
+            Self::High => options.2,
+        }
+    }
 }
 
 pub enum UiEvent {
@@ -56,11 +136,12 @@ pub enum UiEvent {
 enum Command {
     SetPreviewVisible(bool),
     SetAudioEnabled(bool),
+    SetQuality(StreamQuality),
     Stop,
 }
 
-/// Handle used by the UI thread. Dropping it stops the worker, which
-/// drops the session and with it the ADB forward.
+/// Handle used by the UI thread. Dropping it stops the workers, which
+/// drop the session and with it the ADB forward.
 pub struct StreamHandle {
     pub control: std::sync::mpsc::Sender<Packet>,
     commands: std::sync::mpsc::Sender<Command>,
@@ -76,6 +157,10 @@ impl StreamHandle {
 
     pub fn set_audio_enabled(&self, enabled: bool) {
         let _ = self.commands.send(Command::SetAudioEnabled(enabled));
+    }
+
+    pub fn set_quality(&self, quality: StreamQuality) {
+        let _ = self.commands.send(Command::SetQuality(quality));
     }
 
     /// Takes the newest converted preview frame, if any.
@@ -101,36 +186,129 @@ pub struct ObsHandles {
     pub bind_error: Arc<Mutex<Option<String>>>,
 }
 
+/// Throttles keyframe requests: asking on every dropped frame makes the
+/// phone emit a stream of huge keyframes, which starves the very queue
+/// that is already behind. One request per interval is plenty because
+/// the encoder answers with a sync frame right away.
+struct KeyframeThrottle {
+    last: Option<Instant>,
+}
+
+impl KeyframeThrottle {
+    fn new() -> Self {
+        Self { last: None }
+    }
+
+    fn try_acquire(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(600))
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+
+    /// Unconditional request (connect, preview resume, OBS join): these
+    /// are rare, user-visible moments where waiting for the throttle
+    /// would leave a black picture.
+    fn acquire_forced(&mut self) {
+        self.last = Some(Instant::now());
+    }
+}
+
+/// Preview-side counters shared with the forwarder for the stats line.
+#[derive(Default)]
+struct PreviewStats {
+    frames_decoded: u64,
+    decode_errors: u64,
+    preview_fps: f32,
+}
+
+enum PreviewMsg {
+    Config {
+        fps: u8,
+        sps_pps: Vec<u8>,
+    },
+    Frame {
+        key: bool,
+        pts_us: i64,
+        data: Vec<u8>,
+    },
+    SetVisible(bool),
+}
+
+/// Frames waiting for the preview decoder. Small on purpose: a deep
+/// queue only adds preview latency; excess frames are dropped and the
+/// decoder resyncs on a keyframe instead.
+const PREVIEW_QUEUE_CAPACITY: usize = 10;
+
 pub fn spawn(
     session: LinkSession,
     obs: &ObsHandles,
     audio_enabled: bool,
+    quality: StreamQuality,
     ctx: egui::Context,
 ) -> StreamHandle {
     let control = session.control.clone();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (ui_tx, ui_rx) = std::sync::mpsc::channel();
     let preview_slot = Arc::new(Mutex::new(None));
+    let (preview_tx, preview_rx) =
+        std::sync::mpsc::sync_channel::<PreviewMsg>(PREVIEW_QUEUE_CAPACITY);
+    // Set by the forwarder when a preview frame had to be dropped: the
+    // reference chain is broken, so the decoder must wait for a keyframe.
+    let preview_gap = Arc::new(AtomicBool::new(false));
+    let preview_dropped = Arc::new(AtomicU64::new(0));
+    let preview_stats = Arc::new(Mutex::new(PreviewStats::default()));
+    let decoder = PreviewDecoder {
+        messages: preview_rx,
+        control: session.control.clone(),
+        preview_slot: Arc::clone(&preview_slot),
+        gap: Arc::clone(&preview_gap),
+        dropped: Arc::clone(&preview_dropped),
+        stats: Arc::clone(&preview_stats),
+        ctx: ctx.clone(),
+        visible: false,
+        decoder: None,
+        sps_pps: Vec::new(),
+        annexb: Vec::new(),
+        rgb_buf: Vec::new(),
+        awaiting_keyframe: true,
+        stream_fps: 0,
+        last_convert: Instant::now() - Duration::from_secs(1),
+        convert_interval: Duration::from_millis(33),
+        last_drop_seen: 0,
+        last_drop_at: Instant::now() - Duration::from_secs(10),
+        last_pts_us: None,
+        keyframes: KeyframeThrottle::new(),
+        fps_window_start: Instant::now(),
+        fps_window_frames: 0,
+    };
+    std::thread::spawn(move || decoder.run());
     let worker = Worker {
         session,
         republisher: Arc::clone(&obs.republisher),
         keyframe_requested: Arc::clone(&obs.keyframe_requested),
         commands: cmd_rx,
         ui_tx,
-        preview_slot: Arc::clone(&preview_slot),
         ctx,
         audio_enabled,
+        quality,
         preview_visible: false,
-        decoder: None,
-        sps_pps: Vec::new(),
-        annexb: Vec::new(),
-        rgb_buf: Vec::new(),
-        awaiting_keyframe: true,
-        last_convert: Instant::now() - Duration::from_secs(1),
-        last_pts_us: None,
+        preview_tx,
+        preview_gap,
+        preview_dropped,
+        preview_stats,
         stats: Stats::default(),
-        fps_window_start: Instant::now(),
-        fps_window_frames: 0,
+        format: None,
+        last_bitrate_sent: None,
+        keyframes: KeyframeThrottle::new(),
+        rate_window_start: Instant::now(),
+        rate_window_frames: 0,
+        rate_window_bytes: 0,
         last_stats_sent: Instant::now(),
         audio: AudioPlayer::new(),
         last_audio_error: None,
@@ -151,23 +329,22 @@ struct Worker {
     keyframe_requested: Arc<AtomicBool>,
     commands: std::sync::mpsc::Receiver<Command>,
     ui_tx: std::sync::mpsc::Sender<UiEvent>,
-    preview_slot: Arc<Mutex<Option<PreviewFrame>>>,
     ctx: egui::Context,
     audio_enabled: bool,
+    quality: StreamQuality,
     preview_visible: bool,
-    decoder: Option<Decoder>,
-    sps_pps: Vec<u8>,
-    /// Reused Annex B buffer (SPS/PPS + access unit) for the decoder.
-    annexb: Vec<u8>,
-    rgb_buf: Vec<u8>,
-    /// Preview decode is paused until the next keyframe (preview was
-    /// hidden, or packets were dropped): deltas cannot be decoded alone.
-    awaiting_keyframe: bool,
-    last_convert: Instant,
-    last_pts_us: Option<i64>,
+    preview_tx: std::sync::mpsc::SyncSender<PreviewMsg>,
+    preview_gap: Arc<AtomicBool>,
+    preview_dropped: Arc<AtomicU64>,
+    preview_stats: Arc<Mutex<PreviewStats>>,
     stats: Stats,
-    fps_window_start: Instant,
-    fps_window_frames: u64,
+    /// Last announced format (width, height, fps).
+    format: Option<(u32, u32, u8)>,
+    last_bitrate_sent: Option<u32>,
+    keyframes: KeyframeThrottle,
+    rate_window_start: Instant,
+    rate_window_frames: u64,
+    rate_window_bytes: u64,
     last_stats_sent: Instant,
     audio: AudioPlayer,
     last_audio_error: Option<String>,
@@ -177,56 +354,53 @@ impl Worker {
     fn run(mut self) {
         self.audio.set_enabled(self.audio_enabled);
         loop {
-            // Commands first: visibility/audio toggles and stop.
+            // Commands first: visibility/audio/quality toggles and stop.
             loop {
                 match self.commands.try_recv() {
                     Ok(Command::SetPreviewVisible(visible)) => {
-                        if visible && !self.preview_visible {
-                            // Resume cleanly from a keyframe.
-                            self.awaiting_keyframe = true;
-                            let _ = self.session.control.send(Packet::RequestKeyframe);
-                        }
                         self.preview_visible = visible;
+                        // Ordered with the frames that follow it.
+                        let _ = self.preview_tx.send(PreviewMsg::SetVisible(visible));
                     }
                     Ok(Command::SetAudioEnabled(enabled)) => {
                         self.audio_enabled = enabled;
                         self.audio.set_enabled(enabled);
+                    }
+                    Ok(Command::SetQuality(quality)) => {
+                        self.quality = quality;
+                        self.send_bitrate_for_format();
                     }
                     Ok(Command::Stop) => return,
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                 }
             }
-            // A late OBS client asked for a fresh keyframe.
-            if self.keyframe_requested.swap(false, Ordering::Relaxed) {
+            // A late OBS client (or an OBS queue overflow) asked for a
+            // fresh keyframe. Leave the flag set while throttled so the
+            // request goes out as soon as the interval allows.
+            if self.keyframe_requested.load(Ordering::Relaxed) && self.keyframes.try_acquire() {
+                self.keyframe_requested.store(false, Ordering::Relaxed);
                 let _ = self.session.control.send(Packet::RequestKeyframe);
             }
             let first = match self.session.events.recv_timeout(Duration::from_millis(100)) {
                 Ok(event) => event,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    self.maybe_send_stats();
+                    continue;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     self.send_ui(UiEvent::Disconnected("Connection closed.".into()));
                     return;
                 }
             };
-            // Drain what is already queued. A large batch means decode
-            // fell behind: forward everything to OBS, but skip preview
-            // decode for this batch instead of adding more latency.
+            // Drain what is already queued. Forwarding is cheap (no
+            // decode here), so a batch is just forwarded in order; it
+            // must never poison OBS or the preview into a keyframe wait.
             let mut batch = vec![first];
             while batch.len() < 256 {
                 match self.session.events.try_recv() {
                     Ok(event) => batch.push(event),
                     Err(_) => break,
-                }
-            }
-            let behind = batch.len() > 12;
-            if behind && !self.awaiting_keyframe {
-                self.awaiting_keyframe = true;
-                let _ = self.session.control.send(Packet::RequestKeyframe);
-                if let Ok(mut republisher) = self.republisher.lock() {
-                    for client in &mut republisher.clients {
-                        client.awaiting_keyframe = true;
-                    }
                 }
             }
             for event in batch {
@@ -236,6 +410,7 @@ impl Worker {
                             .session
                             .control
                             .send(Packet::SetAudioEnabled(self.audio_enabled));
+                        self.keyframes.acquire_forced();
                         let _ = self.session.control.send(Packet::RequestKeyframe);
                         self.send_ui(UiEvent::Connected { kind, device_name });
                     }
@@ -252,15 +427,37 @@ impl Worker {
                     }
                 }
             }
-            if self.last_stats_sent.elapsed() >= Duration::from_millis(500) {
-                self.last_stats_sent = Instant::now();
-                self.send_ui(UiEvent::Stats(self.stats));
-                let audio_error = self.audio.error();
-                if audio_error != self.last_audio_error {
-                    self.last_audio_error = audio_error.clone();
-                    self.send_ui(UiEvent::AudioError(audio_error));
-                }
-            }
+            self.maybe_send_stats();
+        }
+    }
+
+    fn maybe_send_stats(&mut self) {
+        if self.last_stats_sent.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_stats_sent = Instant::now();
+        // Received rate over the elapsed window, including empty
+        // windows: a stalled stream must read 0 FPS, not freeze at the
+        // last good value.
+        let elapsed = self.rate_window_start.elapsed().as_secs_f32();
+        if elapsed > 0.0 {
+            self.stats.received_fps = self.rate_window_frames as f32 / elapsed;
+            self.stats.bitrate_bps = self.rate_window_bytes as f32 * 8.0 / elapsed;
+        }
+        self.rate_window_start = Instant::now();
+        self.rate_window_frames = 0;
+        self.rate_window_bytes = 0;
+        self.stats.preview_dropped = self.preview_dropped.load(Ordering::Relaxed);
+        if let Ok(preview) = self.preview_stats.lock() {
+            self.stats.frames_decoded = preview.frames_decoded;
+            self.stats.decode_errors = preview.decode_errors;
+            self.stats.preview_fps = preview.preview_fps;
+        }
+        self.send_ui(UiEvent::Stats(self.stats));
+        let audio_error = self.audio.error();
+        if audio_error != self.last_audio_error {
+            self.last_audio_error = audio_error.clone();
+            self.send_ui(UiEvent::AudioError(audio_error));
         }
     }
 
@@ -269,12 +466,31 @@ impl Worker {
         self.ctx.request_repaint();
     }
 
+    /// Sends the encoder bitrate for the announced format and quality.
+    /// Rotation re-announces the same format: skip resending the same
+    /// value so the encoder is not churned for nothing.
+    fn send_bitrate_for_format(&mut self) {
+        let Some((width, height, fps)) = self.format else {
+            return;
+        };
+        let bitrate = self.quality.bitrate_for(width, height, fps);
+        if self.last_bitrate_sent == Some(bitrate) {
+            return;
+        }
+        self.last_bitrate_sent = Some(bitrate);
+        link_core::log(&format!(
+            "set bitrate {} Mbps for {width}x{height}@{fps} ({:?})",
+            bitrate / 1_000_000,
+            self.quality
+        ));
+        let _ = self.session.control.send(Packet::SetBitrate(bitrate));
+    }
+
     fn on_packet(&mut self, packet: Packet) {
-        // Republish for the OBS plugin before anything else, so preview
-        // work can never delay the OBS feed. The encoded message is
-        // shared between clients with Arc instead of cloned per client,
-        // and encoding is skipped entirely when no OBS client is
-        // connected (only Configs are cached for late joiners).
+        // Republish for the OBS plugin before anything else. The encoded
+        // message is shared between clients with Arc instead of cloned
+        // per client, and encoding is skipped entirely when no OBS
+        // client is connected (only Configs are cached for late joiners).
         let kind = match &packet {
             Packet::Config { .. } => Some((true, false, false)),
             Packet::Frame { key, .. } => Some((false, *key, false)),
@@ -305,78 +521,41 @@ impl Worker {
             } => {
                 self.stats.frame_size = (width as u32, height as u32);
                 self.stats.stream_fps = fps;
-                self.sps_pps = sps_pps;
-                self.decoder = Decoder::new().ok();
-                self.awaiting_keyframe = true;
-                self.last_pts_us = None;
+                self.format = Some((width as u32, height as u32, fps));
                 link_core::log(&format!("video config {width}x{height}@{fps}"));
+                self.send_bitrate_for_format();
+                // Configs are rare and must not be dropped: blocking here
+                // is bounded by one in-flight decode.
+                let _ = self.preview_tx.send(PreviewMsg::Config { fps, sps_pps });
             }
             Packet::Frame { key, pts_us, data } => {
                 self.stats.frames_received += 1;
+                self.rate_window_frames += 1;
+                self.rate_window_bytes += data.len() as u64;
                 if self.stats.frames_received == 1 {
                     link_core::log(&format!("first frame: key={key} bytes={}", data.len()));
                 }
-                // A pts jump means the bounded queue dropped deltas:
-                // preview and OBS resync on the next keyframe.
-                if let Some(last) = self.last_pts_us {
-                    let frame_interval = if self.stats.stream_fps > 0 {
-                        1_000_000 / i64::from(self.stats.stream_fps)
-                    } else {
-                        33_333
-                    };
-                    if pts_us - last > frame_interval * 3 && !key {
-                        self.awaiting_keyframe = true;
-                        let _ = self.session.control.send(Packet::RequestKeyframe);
-                    }
-                }
-                self.last_pts_us = Some(pts_us);
                 if !self.preview_visible {
-                    return; // OBS-only / hidden: no decode at all.
+                    return; // OBS-only / hidden: no preview decode at all.
                 }
-                if self.awaiting_keyframe && !key {
-                    return;
-                }
-                if key {
-                    self.awaiting_keyframe = false;
-                }
-                // Take the decoder out so convert_preview can borrow
-                // self while the decoded frame borrows the decoder.
-                let Some(mut decoder) = self.decoder.take() else {
-                    return;
-                };
-                self.annexb.clear();
-                if key {
-                    self.annexb.extend_from_slice(&self.sps_pps);
-                }
-                self.annexb.extend_from_slice(&data);
-                let decoded = decoder.decode(&self.annexb);
-                if let Ok(Some(yuv)) = &decoded {
-                    self.convert_preview(yuv);
-                }
-                match decoded {
-                    Ok(Some(_yuv)) => {
-                        self.stats.frames_decoded += 1;
-                        self.fps_window_frames += 1;
-                        let elapsed = self.fps_window_start.elapsed();
-                        if elapsed >= Duration::from_millis(500) {
-                            self.stats.measured_fps =
-                                self.fps_window_frames as f32 / elapsed.as_secs_f32();
-                            self.fps_window_start = Instant::now();
-                            self.fps_window_frames = 0;
+                // Never block forwarding on the decoder: a full preview
+                // queue drops this frame for the preview only, marks the
+                // reference chain broken and asks for a keyframe so the
+                // preview resyncs promptly instead of at the next GOP.
+                match self
+                    .preview_tx
+                    .try_send(PreviewMsg::Frame { key, pts_us, data })
+                {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                        self.preview_gap.store(true, Ordering::Relaxed);
+                        self.preview_dropped.fetch_add(1, Ordering::Relaxed);
+                        if self.keyframes.try_acquire() {
+                            let _ = self.session.control.send(Packet::RequestKeyframe);
                         }
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.stats.decode_errors += 1;
-                        if self.stats.decode_errors == 1 {
-                            link_core::log(&format!("decode error: {error}"));
-                        }
-                        // Corrupt reference chain: wait for a keyframe.
-                        self.awaiting_keyframe = true;
-                        let _ = self.session.control.send(Packet::RequestKeyframe);
-                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
                 }
-                self.decoder = Some(decoder);
             }
             Packet::AudioConfig {
                 sample_rate,
@@ -391,11 +570,183 @@ impl Worker {
             _ => {}
         }
     }
+}
 
-    /// Converts the decoded frame for the preview, at most 30 times per
-    /// second and only when the UI consumed the previous frame.
+struct PreviewDecoder {
+    messages: std::sync::mpsc::Receiver<PreviewMsg>,
+    control: std::sync::mpsc::Sender<Packet>,
+    preview_slot: Arc<Mutex<Option<PreviewFrame>>>,
+    gap: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+    stats: Arc<Mutex<PreviewStats>>,
+    ctx: egui::Context,
+    visible: bool,
+    decoder: Option<Decoder>,
+    sps_pps: Vec<u8>,
+    /// Reused Annex B buffer (SPS/PPS + access unit) for the decoder.
+    annexb: Vec<u8>,
+    rgb_buf: Vec<u8>,
+    /// Preview decode is paused until the next keyframe (preview was
+    /// hidden, or frames were dropped): deltas cannot be decoded alone.
+    awaiting_keyframe: bool,
+    stream_fps: u8,
+    last_convert: Instant,
+    /// Current conversion cadence: the stream frame interval, doubled
+    /// (up to 250 ms) while drops show decode cannot keep up, so
+    /// conversion stops competing with decode. Decoding itself always
+    /// runs for every queued frame; skipping a delta would break the
+    /// reference chain.
+    convert_interval: Duration,
+    last_drop_seen: u64,
+    last_drop_at: Instant,
+    last_pts_us: Option<i64>,
+    keyframes: KeyframeThrottle,
+    fps_window_start: Instant,
+    fps_window_frames: u64,
+}
+
+impl PreviewDecoder {
+    fn run(mut self) {
+        loop {
+            let message = match self.messages.recv_timeout(Duration::from_millis(250)) {
+                Ok(message) => message,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Decay the preview rate when nothing is converting.
+                    if self.fps_window_start.elapsed() >= Duration::from_secs(1) {
+                        self.fps_window_start = Instant::now();
+                        self.fps_window_frames = 0;
+                        if let Ok(mut stats) = self.stats.lock() {
+                            stats.preview_fps = 0.0;
+                        }
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            match message {
+                PreviewMsg::Config { fps, sps_pps } => {
+                    self.stream_fps = fps;
+                    self.sps_pps = sps_pps;
+                    // Note: OpenH264's num_threads option is documented
+                    // by the crate as likely to segfault, and the phone
+                    // emits single-slice frames that slice threading
+                    // cannot split anyway, so decode stays single
+                    // threaded and overload is shed as preview drops.
+                    self.decoder = Decoder::new().ok();
+                    self.awaiting_keyframe = true;
+                    self.last_pts_us = None;
+                    self.convert_interval = self.target_convert_interval();
+                }
+                PreviewMsg::SetVisible(visible) => {
+                    if visible && !self.visible {
+                        // Resume cleanly from a keyframe.
+                        self.awaiting_keyframe = true;
+                        self.keyframes.acquire_forced();
+                        let _ = self.control.send(Packet::RequestKeyframe);
+                    }
+                    self.visible = visible;
+                }
+                PreviewMsg::Frame { key, pts_us, data } => self.on_frame(key, pts_us, &data),
+            }
+        }
+    }
+
+    fn target_convert_interval(&self) -> Duration {
+        // Convert at up to the stream rate (60 FPS streams get a 60 FPS
+        // preview), never faster than the stream itself.
+        let fps = u32::from(self.stream_fps).clamp(1, 60);
+        Duration::from_micros(1_000_000 / u64::from(fps))
+    }
+
+    fn request_keyframe(&mut self) {
+        if self.keyframes.try_acquire() {
+            let _ = self.control.send(Packet::RequestKeyframe);
+        }
+    }
+
+    fn on_frame(&mut self, key: bool, pts_us: i64, data: &[u8]) {
+        if !self.visible {
+            return;
+        }
+        // A forwarder-side drop broke the reference chain.
+        if self.gap.swap(false, Ordering::Relaxed) && !key {
+            self.awaiting_keyframe = true;
+        }
+        // A pts jump means frames were dropped upstream (phone or ADB
+        // queue): resync on a keyframe, requested immediately.
+        if let Some(last) = self.last_pts_us {
+            let frame_interval = if self.stream_fps > 0 {
+                1_000_000 / i64::from(self.stream_fps)
+            } else {
+                33_333
+            };
+            if pts_us - last > frame_interval * 3 && !key {
+                self.awaiting_keyframe = true;
+                self.request_keyframe();
+            }
+        }
+        self.last_pts_us = Some(pts_us);
+        if self.awaiting_keyframe && !key {
+            return;
+        }
+        if key {
+            self.awaiting_keyframe = false;
+        }
+        // Adapt the conversion cadence to observed overload: fresh
+        // drops halve the conversion rate (decode keeps priority);
+        // two quiet seconds restore the stream-rate cadence.
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        if dropped != self.last_drop_seen {
+            self.last_drop_seen = dropped;
+            self.last_drop_at = Instant::now();
+            self.convert_interval = (self.convert_interval * 2).min(Duration::from_millis(250));
+        } else if self.last_drop_at.elapsed() >= Duration::from_secs(2)
+            && self.convert_interval > self.target_convert_interval()
+        {
+            self.convert_interval = self.target_convert_interval();
+        }
+        // Take the decoder out so convert_preview can borrow self while
+        // the decoded frame borrows the decoder.
+        let Some(mut decoder) = self.decoder.take() else {
+            return;
+        };
+        self.annexb.clear();
+        if key {
+            self.annexb.extend_from_slice(&self.sps_pps);
+        }
+        self.annexb.extend_from_slice(data);
+        let decoded = decoder.decode(&self.annexb);
+        match &decoded {
+            Ok(Some(yuv)) => {
+                if let Ok(mut stats) = self.stats.lock() {
+                    stats.frames_decoded += 1;
+                }
+                self.convert_preview(yuv);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let first = if let Ok(mut stats) = self.stats.lock() {
+                    stats.decode_errors += 1;
+                    stats.decode_errors == 1
+                } else {
+                    false
+                };
+                if first {
+                    link_core::log(&format!("decode error: {error}"));
+                }
+                // Corrupt reference chain: wait for a keyframe.
+                self.awaiting_keyframe = true;
+                self.request_keyframe();
+            }
+        }
+        self.decoder = Some(decoder);
+    }
+
+    /// Converts the decoded frame for the preview at the current
+    /// conversion cadence, and only when the UI consumed the previous
+    /// frame.
     fn convert_preview(&mut self, yuv: &openh264::decoder::DecodedYUV) {
-        if self.last_convert.elapsed() < Duration::from_millis(33) {
+        if self.last_convert.elapsed() < self.convert_interval {
             return;
         }
         if self
@@ -408,11 +759,12 @@ impl Worker {
         }
         self.last_convert = Instant::now();
         let (width, height) = yuv.dimensions();
-        // Cap preview width at 1920: the window is at most ~1120 px wide
-        // and fullscreen rarely needs more; converting full 4K RGB was
-        // the single biggest CPU cost. Integer BT.709 limited-range math
-        // instead of per-pixel f32.
-        let step = (width.div_ceil(1920)).max(1);
+        // Cap the preview width: the window is at most ~1120 px wide.
+        // 60 FPS streams cap lower (1280) because every converted frame
+        // is also a full RGB texture upload on the UI thread; at 30 FPS
+        // and below 1920 keeps fullscreen sharp.
+        let cap = if self.stream_fps > 30 { 1280 } else { 1920 };
+        let step = (width.div_ceil(cap)).max(1);
         let (out_w, out_h) = (width / step, height / step);
         let (ys, us, vs) = yuv.strides();
         let (yp, up, vp) = (yuv.y(), yuv.u(), yuv.v());
@@ -420,19 +772,28 @@ impl Worker {
         let rgb = &mut self.rgb_buf;
         for oy in 0..out_h {
             let y = oy * step;
-            let yrow = &yp[y * ys..y * ys + width];
-            let urow = &up[(y / 2) * us..(y / 2) * us + width / 2];
-            let vrow = &vp[(y / 2) * vs..(y / 2) * vs + width / 2];
             let out = &mut rgb[oy * out_w * 3..(oy + 1) * out_w * 3];
             for ox in 0..out_w {
                 let x = ox * step;
-                let yy = i32::from(yrow[x]);
-                let uu = i32::from(urow[x / 2]) - 128;
-                let vv = i32::from(vrow[x / 2]) - 128;
+                // Box-average the luma block instead of picking one
+                // pixel: nearest-neighbour downscaling of 4K aliased
+                // into visible grain. Chroma is already subsampled, so
+                // its centre sample is enough.
+                let mut luma = 0u32;
+                for dy in 0..step {
+                    let row = &yp[(y + dy) * ys + x..(y + dy) * ys + x + step];
+                    luma += row.iter().map(|&p| u32::from(p)).sum::<u32>();
+                }
+                let yy = (luma / (step * step) as u32) as i32;
+                let cx = (x + step / 2) / 2;
+                let cy = (y + step / 2) / 2;
+                let uu = i32::from(up[cy * us + cx]) - 128;
+                let vv = i32::from(vp[cy * vs + cx]) - 128;
+                let (r, g, b) = yuv_to_rgb(yy, uu, vv);
                 let i = ox * 3;
-                out[i] = (yy + ((359 * vv) >> 8)).clamp(0, 255) as u8;
-                out[i + 1] = (yy - ((88 * uu + 183 * vv) >> 8)).clamp(0, 255) as u8;
-                out[i + 2] = (yy + ((454 * uu) >> 8)).clamp(0, 255) as u8;
+                out[i] = r;
+                out[i + 1] = g;
+                out[i + 2] = b;
             }
         }
         let frame = PreviewFrame {
@@ -444,7 +805,31 @@ impl Worker {
             *slot = Some(frame);
         }
         self.ctx.request_repaint();
+        self.fps_window_frames += 1;
+        let elapsed = self.fps_window_start.elapsed();
+        if elapsed >= Duration::from_millis(500) {
+            if let Ok(mut stats) = self.stats.lock() {
+                stats.preview_fps = self.fps_window_frames as f32 / elapsed.as_secs_f32();
+            }
+            self.fps_window_start = Instant::now();
+            self.fps_window_frames = 0;
+        }
     }
+}
+
+/// BT.709 limited-range YUV to RGB, integer math. The phone encoder
+/// emits limited-range BT.709; treating the luma as full range (the old
+/// conversion) compressed contrast and shifted colours.
+fn yuv_to_rgb(y: i32, u: i32, v: i32) -> (u8, u8, u8) {
+    let yy = 298 * (y - 16) + 128;
+    let r = (yy + 459 * v) >> 8;
+    let g = (yy - 55 * u - 136 * v) >> 8;
+    let b = (yy + 541 * u) >> 8;
+    (
+        r.clamp(0, 255) as u8,
+        g.clamp(0, 255) as u8,
+        b.clamp(0, 255) as u8,
+    )
 }
 
 /// One OBS plugin client with its own bounded queue of shared messages.
@@ -457,15 +842,30 @@ pub struct ObsClient {
 
 /// Shared OBS republisher state: clients plus the last video/audio Config,
 /// so a source added mid-stream can start decoding immediately.
-#[derive(Default)]
 pub struct ObsRepublisher {
     pub clients: Vec<ObsClient>,
     pub last_config: Option<Arc<[u8]>>,
     pub last_audio_config: Option<Arc<[u8]>>,
+    /// Set when a client queue overflows, so the forwarder asks the
+    /// phone for a keyframe right away instead of leaving OBS frozen
+    /// until the next natural one.
+    keyframe_requested: Arc<AtomicBool>,
+}
+
+impl Default for ObsRepublisher {
+    fn default() -> Self {
+        Self {
+            clients: Vec::new(),
+            last_config: None,
+            last_audio_config: None,
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl ObsRepublisher {
     fn publish(&mut self, message: &Arc<[u8]>, is_config: bool, is_key: bool, is_audio: bool) {
+        let keyframe_requested = Arc::clone(&self.keyframe_requested);
         self.clients.retain_mut(|client| {
             // Audio never depends on video keyframes: always forward it.
             if client.awaiting_keyframe && !is_config && !is_key && !is_audio {
@@ -479,6 +879,9 @@ impl ObsRepublisher {
                     true
                 }
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    if !client.awaiting_keyframe {
+                        keyframe_requested.store(true, Ordering::Relaxed);
+                    }
                     client.awaiting_keyframe = true;
                     true
                 }
@@ -502,8 +905,11 @@ impl ObsRepublisher {
 /// stream (video and audio). New clients immediately get the cached
 /// Config and AudioConfig and trigger a keyframe request.
 pub fn spawn_obs_republisher() -> ObsHandles {
-    let republisher = Arc::new(Mutex::new(ObsRepublisher::default()));
     let keyframe_requested = Arc::new(AtomicBool::new(false));
+    let republisher = Arc::new(Mutex::new(ObsRepublisher {
+        keyframe_requested: Arc::clone(&keyframe_requested),
+        ..ObsRepublisher::default()
+    }));
     let bind_error = Arc::new(Mutex::new(None));
     let shared = Arc::clone(&republisher);
     let flag = Arc::clone(&keyframe_requested);
@@ -520,9 +926,11 @@ pub fn spawn_obs_republisher() -> ObsHandles {
         };
         for stream in listener.incoming().flatten() {
             let _ = stream.set_nodelay(true);
-            // 32 messages is about half a second of 60 FPS video: enough
-            // for a momentary OBS stall, small enough to bound RAM.
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(32);
+            // 90 messages is 1.5 s of 60 FPS video plus audio: enough
+            // for a momentary OBS stall (scene switch, encoder spike)
+            // without a keyframe resync, small enough to bound RAM.
+            // Messages are Arc-shared between clients.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(90);
             if let Ok(mut state) = shared.lock() {
                 if let Some(config) = &state.last_config {
                     let _ = tx.try_send(Arc::clone(config));
@@ -551,5 +959,64 @@ pub fn spawn_obs_republisher() -> ObsHandles {
         republisher,
         keyframe_requested,
         bind_error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitrate_scales_with_format_and_quality() {
+        // Balanced is the phone's recommended bitrate for the format.
+        assert_eq!(
+            StreamQuality::Balanced.bitrate_for(3840, 2160, 30),
+            24_000_000
+        );
+        assert_eq!(
+            StreamQuality::Balanced.bitrate_for(3840, 2160, 60),
+            36_000_000
+        );
+        assert_eq!(
+            StreamQuality::Balanced.bitrate_for(1920, 1080, 60),
+            16_000_000
+        );
+        assert_eq!(
+            StreamQuality::Balanced.bitrate_for(1920, 1080, 30),
+            10_000_000
+        );
+        assert_eq!(
+            StreamQuality::Balanced.bitrate_for(1280, 720, 30),
+            6_000_000
+        );
+        // Portrait has the same pixel count as landscape.
+        assert_eq!(
+            StreamQuality::Balanced.bitrate_for(2160, 3840, 60),
+            36_000_000
+        );
+        assert_eq!(StreamQuality::High.bitrate_for(3840, 2160, 60), 50_000_000);
+        assert_eq!(StreamQuality::Saver.bitrate_for(3840, 2160, 30), 14_000_000);
+        assert_eq!(
+            StreamQuality::from_config(Some("high")),
+            StreamQuality::High
+        );
+        assert_eq!(
+            StreamQuality::from_config(Some("bogus")),
+            StreamQuality::Balanced
+        );
+        assert_eq!(StreamQuality::from_config(None), StreamQuality::Balanced);
+    }
+
+    #[test]
+    fn bt709_limited_range_conversion() {
+        // Limited-range black and white map to full-range extremes.
+        assert_eq!(yuv_to_rgb(16, 0, 0), (0, 0, 0));
+        assert_eq!(yuv_to_rgb(235, 0, 0), (255, 255, 255));
+        // Mid grey stays neutral.
+        let (r, g, b) = yuv_to_rgb(126, 0, 0);
+        assert_eq!((r, g, b), (128, 128, 128));
+        // Saturated red (BT.709 limited: Y=63, U=-58, V=112 approx).
+        let (r, g, b) = yuv_to_rgb(63, -58, 112);
+        assert!(r > 240 && g < 20 && b < 20, "got ({r}, {g}, {b})");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "camera-link-obs"
-version = "0.2.14"
+version = "0.2.15"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "OBS Studio source plugin for Camera Link"
