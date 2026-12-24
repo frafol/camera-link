@@ -40,7 +40,7 @@ jobs:
             formats: dmg
             asset_glob: "target/release/*.dmg"
             asset_name: camera-link-macos-arm64.dmg
-          - os: macos-15-intel
+          - os: macos-13
             label: macos-x64
             formats: dmg
             asset_glob: "target/release/*.dmg"
@@ -57,7 +57,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev patchelf libfuse2t64 libobs-dev
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev patchelf libfuse2t64 libobs-dev
       - name: Tests before packaging
         run: cargo test -p link-protocol -p link-core
       - name: Build release binary
@@ -167,8 +167,6 @@ jobs:
   publish:
     name: Publish release with SHA-256 sums
     needs: build
-    # One failing optional platform must not block the whole release.
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -198,7 +196,6 @@ jobs:
         if: steps.existing.outputs.exists != 'true'
         working-directory: installers
         run: |
-          test -f camera-link-windows-x64-setup.exe
           sha256sum camera-link-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
