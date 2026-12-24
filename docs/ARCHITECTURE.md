@@ -81,6 +81,18 @@ the phone; the OBS plugin is a thin receiver/decoder that outputs video via
 - ADB startup and transport run on worker threads. The egui thread only
   polls their result channels, so connection setup does not block navigation
   or repaint.
+- A dedicated stream worker thread owns each session: OBS republishing
+  first (shared `Arc` messages, encoding skipped with no OBS client),
+  audio playback, and preview decode only while a preview surface is
+  visible. Preview conversion is integer math capped at 1920 px / 30 FPS
+  through a one-slot mailbox. The ADB event queue is bounded (90 packets);
+  excess delta/audio frames drop and resync on the next keyframe instead
+  of growing RAM and latency. Repaints are event-driven while streaming.
+- Closing the window hides to the system tray by default (Settings
+  toggle, persisted): stream/OBS/audio continue, preview decode pauses.
+  Right-click the tray icon for Open/Quit; left click restores. Linux
+  uses the StatusNotifierItem (KSNI) backend, no GTK system libraries;
+  without a StatusNotifier host, closing quits as before.
 - Dropping a transport session closes its control channel; the ADB worker
   exits and removes the `adb forward` instead of polling forever after a
   disconnect.

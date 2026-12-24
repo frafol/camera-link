@@ -93,5 +93,10 @@
   "No audio output device found": "Nenhum dispositivo de saída de áudio encontrado",
   "Invalid audio format from phone": "Formato de áudio inválido do telefone",
   "Unsupported audio output format": "Formato de saída de áudio não suportado",
-  "Could not start audio playback": "Não foi possível iniciar a reprodução de áudio"
+  "Could not start audio playback": "Não foi possível iniciar a reprodução de áudio",
+  "Open Camera Link": "Abrir o Camera Link",
+  "Quit Camera Link": "Sair do Camera Link",
+  "Keep running in the system tray when the window is closed": "Continuar em execução na bandeja do sistema ao fechar a janela",
+  "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.": "A transmissão, o sinal do OBS e o áudio continuam em segundo plano. Clique com o botão direito no ícone da bandeja para reabrir o Camera Link ou sair de verdade.",
+  "System tray unavailable on this system: closing the window quits the app.": "Bandeja do sistema indisponível neste sistema: ao fechar a janela, o aplicativo é encerrado."
 }

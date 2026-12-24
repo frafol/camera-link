@@ -38,8 +38,14 @@ pub fn adb_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Bounded packet queue between the ADB reader thread and the consumer.
+/// Unbounded, a slow consumer (4K decode) turned into unbounded RAM and
+/// seconds of latency; bounded, excess delta frames are dropped instead
+/// and the stream resynchronises on the next keyframe.
+pub const EVENT_QUEUE_CAPACITY: usize = 90;
+
 pub fn connect(port: u16) -> Result<LinkSession, String> {
-    let (event_tx, event_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
     let (control_tx, control_rx) = mpsc::channel::<Packet>();
     let worker = std::thread::spawn(move || {
         if let Err(error) = run(port, &event_tx, &control_rx) {
@@ -55,7 +61,7 @@ pub fn connect(port: u16) -> Result<LinkSession, String> {
 
 fn run(
     port: u16,
-    events: &mpsc::Sender<LinkEvent>,
+    events: &mpsc::SyncSender<LinkEvent>,
     control: &mpsc::Receiver<Packet>,
 ) -> Result<(), String> {
     let serial = pick_device()?;
@@ -127,9 +133,30 @@ fn parse_devices(text: &str) -> Result<String, String> {
     )
 }
 
+/// Sends one packet without ever blocking the reader thread on a slow
+/// consumer: when the bounded queue is full, delta video frames and audio
+/// frames are dropped (the consumer detects the gap and requests a
+/// keyframe). Configs and keyframes are rare and always delivered.
+/// Returns false when the consumer is gone.
+fn send_packet(events: &mpsc::SyncSender<LinkEvent>, packet: Packet) -> bool {
+    let droppable = matches!(
+        packet,
+        Packet::Frame { key: false, .. } | Packet::AudioFrame { .. }
+    );
+    if droppable {
+        match events.try_send(LinkEvent::Packet(packet)) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => true, // dropped on purpose
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    } else {
+        events.send(LinkEvent::Packet(packet)).is_ok()
+    }
+}
+
 fn run_forwarded(
     port: u16,
-    events: &mpsc::Sender<LinkEvent>,
+    events: &mpsc::SyncSender<LinkEvent>,
     control: &mpsc::Receiver<Packet>,
 ) -> Result<(), String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
@@ -137,6 +164,7 @@ fn run_forwarded(
     stream
         .set_read_timeout(Some(Duration::from_millis(250)))
         .ok();
+    let _ = stream.set_nodelay(true);
     // Minimal WebSocket client handshake. The phone's server is a small
     // RFC 6455 implementation; frames from the phone are unmasked binary.
     let key_bytes = websocket_key_bytes();
@@ -153,7 +181,7 @@ fn run_forwarded(
     let mut buffer: Vec<u8> = Vec::new();
     let mut fragmented = Vec::new();
     let mut fragment_open = false;
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = [0u8; 256 * 1024];
     // Read the handshake response headers first. The phone may take a
     // moment to answer, so retry on read timeouts for up to 5 seconds and
     // cap the header size.
@@ -240,8 +268,14 @@ fn run_forwarded(
                 return Ok(());
             }
         }
-        while let Some((opcode_fin, payload, consumed)) = decode_server_frame(&buffer) {
-            buffer.drain(..consumed);
+        // Offset-based consumption: draining the front memmoved the whole
+        // remaining backlog for every frame.
+        let mut offset = 0usize;
+        while let Some((opcode_fin, payload_range, consumed)) =
+            decode_server_frame(&buffer[offset..])
+        {
+            let payload = &buffer[offset + payload_range.start..offset + payload_range.end];
+            offset += consumed;
             let fin = opcode_fin & 0x80 != 0;
             let opcode = opcode_fin & 0x0F;
             match opcode {
@@ -254,7 +288,7 @@ fn run_forwarded(
                 }
                 0x9 => {
                     // Respond to ping with a masked pong (client frames are masked).
-                    let pong = encode_client_control_frame(0xA, &payload);
+                    let pong = encode_client_control_frame(0xA, payload);
                     if stream.write_all(&pong).is_err() {
                         return Ok(());
                     }
@@ -270,9 +304,9 @@ fn run_forwarded(
                         if payload.is_empty() {
                             continue;
                         }
-                        match decode_packet(&payload) {
+                        match decode_packet(payload) {
                             Ok(packet) => {
-                                if events.send(LinkEvent::Packet(packet)).is_err() {
+                                if !send_packet(events, packet) {
                                     return Ok(());
                                 }
                             }
@@ -282,7 +316,7 @@ fn run_forwarded(
                         // The Android companion currently sends complete messages,
                         // but preserve RFC 6455 compatibility for fragmented frames.
                         fragmented.clear();
-                        fragmented.extend_from_slice(&payload);
+                        fragmented.extend_from_slice(payload);
                         if fragmented.len() > link_protocol::MAX_PACKET_BYTES {
                             return Err(
                                 "fragmented WebSocket message exceeds the packet limit".into()
@@ -292,7 +326,7 @@ fn run_forwarded(
                     }
                 }
                 0x0 if fragment_open => {
-                    fragmented.extend_from_slice(&payload);
+                    fragmented.extend_from_slice(payload);
                     if fragmented.len() > link_protocol::MAX_PACKET_BYTES {
                         return Err("fragmented WebSocket message exceeds the packet limit".into());
                     }
@@ -300,7 +334,7 @@ fn run_forwarded(
                         fragment_open = false;
                         match decode_packet(&fragmented) {
                             Ok(packet) => {
-                                if events.send(LinkEvent::Packet(packet)).is_err() {
+                                if !send_packet(events, packet) {
                                     return Ok(());
                                 }
                             }
@@ -315,6 +349,9 @@ fn run_forwarded(
                 0x1 => return Err("unexpected text frame from phone".into()),
                 _ => {}
             }
+        }
+        if offset > 0 {
+            buffer.drain(..offset);
         }
     }
 }
@@ -451,9 +488,11 @@ fn encode_client_control_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes one unmasked server WebSocket frame.
-/// Returns the opcode, payload, and consumed byte count. The caller handles
-/// fragmented binary messages and control frames separately.
-fn decode_server_frame(buffer: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
+/// Returns the opcode, the payload range inside `buffer`, and the consumed
+/// byte count. Returning a range avoids copying every frame payload (a 4K
+/// keyframe is hundreds of KB) before it is copied once into the packet.
+/// The caller handles fragmented binary messages and control frames.
+fn decode_server_frame(buffer: &[u8]) -> Option<(u8, std::ops::Range<usize>, usize)> {
     if buffer.len() < 2 {
         return None;
     }
@@ -468,7 +507,7 @@ fn decode_server_frame(buffer: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
     // be unmasked. Reject extensions/reserved opcodes and fragmented control
     // frames instead of silently consuming malformed bytes.
     if rsv != 0 || masked || !matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xA) {
-        return Some((0xFF, Vec::new(), buffer.len()));
+        return Some((0xFF, 0..0, buffer.len()));
     }
 
     let mut offset = 2;
@@ -481,7 +520,7 @@ fn decode_server_frame(buffer: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
             let value = u16::from_be_bytes([buffer[offset], buffer[offset + 1]]) as u64;
             offset += 2;
             if value < 126 {
-                return Some((0xFF, Vec::new(), buffer.len()));
+                return Some((0xFF, 0..0, buffer.len()));
             }
             value
         }
@@ -494,7 +533,7 @@ fn decode_server_frame(buffer: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
             offset += 8;
             let value = u64::from_be_bytes(bytes);
             if value < 65_536 || value >> 63 != 0 {
-                return Some((0xFF, Vec::new(), buffer.len()));
+                return Some((0xFF, 0..0, buffer.len()));
             }
             value
         }
@@ -503,23 +542,22 @@ fn decode_server_frame(buffer: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
 
     let control = opcode & 0x08 != 0;
     if control && (!fin || len > 125) {
-        return Some((0xFF, Vec::new(), buffer.len()));
+        return Some((0xFF, 0..0, buffer.len()));
     }
     let Ok(payload_len) = usize::try_from(len) else {
-        return Some((0xFF, Vec::new(), buffer.len()));
+        return Some((0xFF, 0..0, buffer.len()));
     };
     // H.264 packets are capped by the shared wire protocol. A frame itself
     // can include the 4-byte prefix and packet payload.
     if payload_len > link_protocol::MAX_PACKET_BYTES + 4 {
-        return Some((0xFF, Vec::new(), buffer.len()));
+        return Some((0xFF, 0..0, buffer.len()));
     }
     if buffer.len() < offset + payload_len {
         return None;
     }
-    let payload = buffer[offset..offset + payload_len].to_vec();
     Some((
         opcode | if fin { 0x80 } else { 0 },
-        payload,
+        offset..offset + payload_len,
         offset + payload_len,
     ))
 }
@@ -531,7 +569,7 @@ mod tests {
     #[test]
     fn decodes_binary_server_frame() {
         let frame = [0x82, 0x03, 1, 2, 3];
-        assert_eq!(decode_server_frame(&frame), Some((0x82, vec![1, 2, 3], 5)));
+        assert_eq!(decode_server_frame(&frame), Some((0x82, 2..5, 5)));
     }
 
     #[test]
@@ -550,16 +588,16 @@ mod tests {
     fn parses_ping_and_close_control_frames() {
         assert_eq!(
             decode_server_frame(&[0x89, 0x01, b'P']),
-            Some((0x89, vec![b'P'], 3))
+            Some((0x89, 2..3, 3))
         );
-        assert_eq!(decode_server_frame(&[0x88, 0x00]), Some((0x88, vec![], 2)));
+        assert_eq!(decode_server_frame(&[0x88, 0x00]), Some((0x88, 2..2, 2)));
     }
 
     #[test]
     fn rejects_masked_server_frames() {
         assert_eq!(
             decode_server_frame(&[0x82, 0x81, 0, 0, 0, 0, 1]),
-            Some((0xFF, vec![], 7))
+            Some((0xFF, 0..0, 7))
         );
     }
 
@@ -567,28 +605,28 @@ mod tests {
     fn rejects_non_canonical_lengths_and_invalid_control_frames() {
         assert_eq!(
             decode_server_frame(&[0x82, 126, 0, 1, 7]),
-            Some((0xFF, vec![], 5))
+            Some((0xFF, 0..0, 5))
         );
         assert_eq!(
             decode_server_frame(&[0x09, 126, 0, 126]),
-            Some((0xFF, vec![], 4))
+            Some((0xFF, 0..0, 4))
         );
-        assert_eq!(decode_server_frame(&[0x83, 0x00]), Some((0xFF, vec![], 2)));
+        assert_eq!(decode_server_frame(&[0x83, 0x00]), Some((0xFF, 0..0, 2)));
     }
 
     #[test]
     fn preserves_non_final_and_final_continuation_flags() {
         assert_eq!(
             decode_server_frame(&[0x02, 0x01, b'a']),
-            Some((0x02, vec![b'a'], 3))
+            Some((0x02, 2..3, 3))
         );
         assert_eq!(
             decode_server_frame(&[0x80, 0x01, b'b']),
-            Some((0x80, vec![b'b'], 3))
+            Some((0x80, 2..3, 3))
         );
         assert_eq!(
             decode_server_frame(&[0x00, 0x01, b'c']),
-            Some((0x00, vec![b'c'], 3))
+            Some((0x00, 2..3, 3))
         );
     }
 

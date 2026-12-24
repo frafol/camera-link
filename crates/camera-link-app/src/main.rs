@@ -11,16 +11,17 @@
 //! `SetAudioEnabled` to the phone on connect and on every change.
 
 mod audio;
+mod config;
 mod i18n;
+mod stream;
 mod theme;
+mod tray;
 
 use eframe::egui;
-use link_core::{adb, update, LinkEvent, LinkSession, TransportKind};
-use link_protocol::{encode_message, Packet};
-use openh264::decoder::Decoder;
-use openh264::formats::YUVSource;
+use link_core::{adb, update, LinkSession, TransportKind};
+use link_protocol::Packet;
 use std::io::Read;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn main() -> eframe::Result {
     link_core::log(concat!("app start v", env!("CARGO_PKG_VERSION")));
@@ -40,7 +41,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(App::new(cc.egui_ctx.clone())))
         }),
     );
     match result {
@@ -112,31 +113,21 @@ enum Phase {
 struct App {
     section: Section,
     phase: Phase,
-    session: Option<LinkSession>,
+    /// Stream worker thread handle (decode/OBS/audio off the UI thread).
+    stream: Option<stream::StreamHandle>,
     transport: Option<TransportKind>,
     device_name: String,
     status: String,
     error: Option<String>,
-    decoder: Option<Decoder>,
-    sps_pps: Vec<u8>,
-    rgb_buf: Vec<u8>,
     texture: Option<egui::TextureHandle>,
-    frame_size: (u32, u32),
-    stream_fps: u8,
-    frames_decoded: u64,
-    frames_received: u64,
-    decode_errors: u64,
-    fps_window_start: Instant,
-    fps_window_frames: u64,
-    measured_fps: f32,
+    stats: stream::Stats,
+    audio_error: Option<String>,
     update: Option<update::UpdateInfo>,
     update_checked: bool,
     update_rx: Option<std::sync::mpsc::Receiver<Result<Option<update::UpdateInfo>, String>>>,
     update_download_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     verified_installer: Option<std::path::PathBuf>,
-    obs_republisher: std::sync::Arc<std::sync::Mutex<ObsRepublisher>>,
-    obs_keyframe_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    obs_bind_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    obs: stream::ObsHandles,
     update_error: Option<String>,
     i18n: i18n::I18n,
     obs_status: Option<String>,
@@ -147,55 +138,72 @@ struct App {
     /// as `SetAudioEnabled` on connect and on every change; OFF also stops
     /// audio towards OBS, because the phone stops sending it.
     audio_enabled: bool,
-    audio: audio::AudioPlayer,
     preview_fullscreen: bool,
     video_window_open: bool,
+    /// System tray icon; None when the platform tray is unavailable, in
+    /// which case closing the window always quits.
+    tray: Option<tray::Tray>,
+    /// Settings toggle: closing the window hides to the tray (persisted,
+    /// default ON).
+    keep_in_tray: bool,
+    /// Window currently hidden in the tray.
+    hidden: bool,
+    /// Real exit requested from the tray menu.
+    quitting: bool,
+    preview_visible_sent: bool,
+    tray_lang: String,
+    ctx: egui::Context,
 }
 
 impl App {
-    fn new() -> Self {
-        let (obs_republisher, obs_keyframe_requested, obs_bind_error) = spawn_obs_republisher();
+    fn new(ctx: egui::Context) -> Self {
         let i18n = i18n::I18n::new();
+        let tray = match tray::Tray::new(
+            ctx.clone(),
+            i18n.t("Open Camera Link"),
+            i18n.t("Quit Camera Link"),
+        ) {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                link_core::log(&format!("system tray unavailable: {error}"));
+                None
+            }
+        };
         Self {
             section: Section::Devices,
             phase: Phase::Idle,
-            session: None,
+            stream: None,
             transport: None,
             device_name: String::new(),
             status: i18n
                 .t("Connect your phone with a USB cable, enable USB debugging, then connect.")
                 .into(),
             error: None,
-            decoder: None,
-            sps_pps: Vec::new(),
-            rgb_buf: Vec::new(),
             texture: None,
-            frame_size: (0, 0),
-            stream_fps: 0,
-            frames_decoded: 0,
-            frames_received: 0,
-            decode_errors: 0,
-            fps_window_start: Instant::now(),
-            fps_window_frames: 0,
-            measured_fps: 0.0,
+            stats: stream::Stats::default(),
+            audio_error: None,
             update: None,
             update_checked: false,
             update_rx: None,
             update_download_rx: None,
             verified_installer: None,
-            obs_republisher,
-            obs_keyframe_requested,
-            obs_bind_error,
+            obs: stream::spawn_obs_republisher(),
             update_error: None,
+            tray_lang: i18n.code.clone(),
             i18n,
             obs_status: None,
             obs_rx: None,
             adb_rx: None,
             connect_rx: None,
             audio_enabled: true,
-            audio: audio::AudioPlayer::new(),
             preview_fullscreen: false,
             video_window_open: false,
+            tray,
+            keep_in_tray: config::keep_in_tray(),
+            hidden: false,
+            quitting: false,
+            preview_visible_sent: false,
+            ctx,
         }
     }
 
@@ -243,9 +251,9 @@ impl App {
 
     fn set_audio_enabled(&mut self, enabled: bool) {
         self.audio_enabled = enabled;
-        self.audio.set_enabled(enabled);
-        if let Some(session) = &self.session {
-            let _ = session.control.send(Packet::SetAudioEnabled(enabled));
+        if let Some(stream) = &self.stream {
+            stream.set_audio_enabled(enabled);
+            let _ = stream.control.send(Packet::SetAudioEnabled(enabled));
         }
     }
 
@@ -266,7 +274,13 @@ impl App {
             match rx.try_recv() {
                 Ok(Ok(session)) => {
                     self.connect_rx = None;
-                    self.session = Some(session);
+                    self.preview_visible_sent = false;
+                    self.stream = Some(stream::spawn(
+                        session,
+                        &self.obs,
+                        self.audio_enabled,
+                        self.ctx.clone(),
+                    ));
                 }
                 Ok(Err(error)) => {
                     self.connect_rx = None;
@@ -298,56 +312,36 @@ impl App {
     /// Single teardown path for user disconnect, transport drop, errors and
     /// closed channels: clears every piece of per-session state.
     fn reset_session(&mut self, status: String, error: Option<String>) {
-        self.session = None;
+        // Dropping the handle stops the worker and the ADB session.
+        self.stream = None;
         self.transport = None;
         self.phase = Phase::Idle;
-        self.decoder = None;
         self.texture = None;
-        self.sps_pps.clear();
-        self.frame_size = (0, 0);
-        self.stream_fps = 0;
-        self.frames_decoded = 0;
-        self.frames_received = 0;
-        self.decode_errors = 0;
-        self.fps_window_frames = 0;
-        self.fps_window_start = Instant::now();
-        self.measured_fps = 0.0;
+        self.stats = stream::Stats::default();
+        self.audio_error = None;
+        self.preview_visible_sent = false;
         self.status = status;
         if error.is_some() {
             self.error = error;
         }
-        self.audio.stop();
-        if let Ok(mut republisher) = self.obs_republisher.lock() {
-            republisher.last_config = None;
-            republisher.last_audio_config = None;
-            for client in &mut republisher.clients {
-                client.awaiting_keyframe = true;
-            }
+        if let Ok(mut republisher) = self.obs.republisher.lock() {
+            republisher.reset();
         }
     }
 
+    /// Drains worker events (status, stats, audio errors) and uploads
+    /// the newest preview frame. All heavy per-frame work happens on
+    /// the worker thread; this only moves finished results.
     fn poll_session(&mut self, ctx: &egui::Context) {
-        // Drain first, process after: handling a packet mutates self.
         let mut events = Vec::new();
-        let mut channel_closed = false;
-        if let Some(session) = &self.session {
-            loop {
-                match session.events.try_recv() {
-                    Ok(event) => events.push(event),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        channel_closed = true;
-                        break;
-                    }
-                }
+        if let Some(stream) = &self.stream {
+            while let Ok(event) = stream.ui_rx.try_recv() {
+                events.push(event);
             }
         }
-        let last_packet = events
-            .iter()
-            .rposition(|e| matches!(e, LinkEvent::Packet(_)));
-        for (index, event) in events.into_iter().enumerate() {
+        for event in events {
             match event {
-                LinkEvent::Connected { kind, device_name } => {
+                stream::UiEvent::Connected { kind, device_name } => {
                     self.transport = Some(kind);
                     self.device_name = device_name;
                     self.phase = Phase::Streaming;
@@ -356,26 +350,12 @@ impl App {
                         .i18n
                         .t("Connected. Start LIVE on the phone if the picture is black.")
                         .into();
-                    if let Some(session) = &self.session {
-                        let _ = session
-                            .control
-                            .send(Packet::SetAudioEnabled(self.audio_enabled));
-                        let _ = session.control.send(Packet::RequestKeyframe);
-                    }
-                    self.audio.set_enabled(self.audio_enabled);
                 }
-                LinkEvent::Packet(packet) => {
-                    self.on_packet(ctx, packet, Some(index) == last_packet)
-                }
-                LinkEvent::Disconnected(reason) => {
-                    link_core::log(&format!("disconnected: {reason}"));
-                    // Shown as an error too: otherwise the preview just falls
-                    // back to its empty state with no visible explanation.
+                stream::UiEvent::Disconnected(reason) => {
                     self.reset_session(reason.clone(), Some(reason));
                     return;
                 }
-                LinkEvent::Error(error) => {
-                    link_core::log(&format!("session error: {error}"));
+                stream::UiEvent::Error(error) => {
                     self.reset_session(
                         self.i18n
                             .t("Connection failed. Check the phone prompt and USB cable, then retry.")
@@ -384,144 +364,63 @@ impl App {
                     );
                     return;
                 }
+                stream::UiEvent::Stats(stats) => self.stats = stats,
+                stream::UiEvent::AudioError(error) => self.audio_error = error,
             }
         }
-        if channel_closed && self.session.is_some() {
-            self.reset_session(self.i18n.t("Connection closed.").into(), None);
-        }
-        // A late OBS client asked for a fresh keyframe.
-        if self
-            .obs_keyframe_requested
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            if let Some(session) = &self.session {
-                let _ = session.control.send(Packet::RequestKeyframe);
+        if let Some(stream) = &self.stream {
+            if let Some(frame) = stream.take_preview_frame() {
+                let image = egui::ColorImage::from_rgb([frame.width, frame.height], &frame.rgb);
+                match &mut self.texture {
+                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.texture = Some(ctx.load_texture(
+                            "live-preview",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+            }
+            // Preview decode only runs while a preview surface is on
+            // screen: not in other sections, not hidden in the tray.
+            let visible = !self.hidden
+                && self.phase == Phase::Streaming
+                && (self.section == Section::Preview
+                    || self.preview_fullscreen
+                    || self.video_window_open);
+            if visible != self.preview_visible_sent {
+                self.preview_visible_sent = visible;
+                stream.set_preview_visible(visible);
             }
         }
     }
 
-    fn on_packet(&mut self, ctx: &egui::Context, packet: Packet, upload_texture: bool) {
-        // Republish for the OBS plugin before decoding for the preview.
-        // Audio packets are forwarded too, so OBS gets the phone microphone.
-        if matches!(
-            packet,
-            Packet::Config { .. }
-                | Packet::Frame { .. }
-                | Packet::AudioConfig { .. }
-                | Packet::AudioFrame { .. }
-        ) {
-            let message = encode_message(&packet);
-            let is_config = matches!(packet, Packet::Config { .. });
-            let is_audio_config = matches!(packet, Packet::AudioConfig { .. });
-            let is_key = matches!(packet, Packet::Frame { key: true, .. });
-            let is_audio = matches!(packet, Packet::AudioFrame { .. });
-            if let Ok(mut republisher) = self.obs_republisher.lock() {
-                if is_config {
-                    // Cached so an OBS source added mid-stream can start.
-                    republisher.last_config = Some(message.clone());
-                }
-                if is_audio_config {
-                    republisher.last_audio_config = Some(message.clone());
-                }
-                republisher.publish(&message, is_config || is_audio_config, is_key, is_audio);
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        // Refresh tray menu labels once a language download finished.
+        if self.tray_lang != self.i18n.code && !self.i18n.downloading {
+            self.tray_lang = self.i18n.code.clone();
+            if let Some(tray) = &self.tray {
+                tray.set_labels(
+                    self.i18n.t("Open Camera Link"),
+                    self.i18n.t("Quit Camera Link"),
+                );
             }
         }
-        match packet {
-            Packet::Config {
-                width,
-                height,
-                fps,
-                sps_pps,
-            } => {
-                self.frame_size = (width as u32, height as u32);
-                self.stream_fps = fps;
-                self.sps_pps = sps_pps;
-                self.decoder = Decoder::new().ok();
-                link_core::log(&format!("video config {width}x{height}@{fps}"));
+        let action = self.tray.as_ref().and_then(|tray| tray.poll());
+        match action {
+            Some(tray::TrayAction::Show) => {
+                self.hidden = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                link_core::log("window restored from system tray");
             }
-            Packet::Frame { key, data, .. } => {
-                self.frames_received += 1;
-                if self.frames_received == 1 {
-                    link_core::log(&format!("first frame: key={key} bytes={}", data.len()));
-                }
-                let Some(decoder) = &mut self.decoder else {
-                    return;
-                };
-                let mut annexb = Vec::with_capacity(self.sps_pps.len() + data.len());
-                if key {
-                    annexb.extend_from_slice(&self.sps_pps);
-                }
-                annexb.extend_from_slice(&data);
-                let decoded = decoder.decode(&annexb);
-                if let Err(error) = &decoded {
-                    self.decode_errors += 1;
-                    if self.decode_errors == 1 {
-                        link_core::log(&format!("decode error: {error}"));
-                    }
-                }
-                if let Ok(Some(yuv)) = decoded {
-                    // Decode every frame (deltas depend on them) but only
-                    // convert/upload the newest one in this batch.
-                    if !upload_texture {
-                        self.frames_decoded += 1;
-                        self.fps_window_frames += 1;
-                        return;
-                    }
-                    let (width, height) = yuv.dimensions();
-                    // Preview conversion at half resolution for large
-                    // frames: full-res CPU RGB conversion every frame is
-                    // what made the preview lag despite 50-60 decoded FPS.
-                    let step = if width > 1600 { 2 } else { 1 };
-                    let (out_w, out_h) = (width / step, height / step);
-                    let (ys, us, vs) = yuv.strides();
-                    let (yp, up, vp) = (yuv.y(), yuv.u(), yuv.v());
-                    self.rgb_buf.resize(out_w * out_h * 3, 0);
-                    let rgb = &mut self.rgb_buf;
-                    for oy in 0..out_h {
-                        let y = oy * step;
-                        for ox in 0..out_w {
-                            let x = ox * step;
-                            let yy = yp[y * ys + x] as f32;
-                            let uu = up[(y / 2) * us + x / 2] as f32 - 128.0;
-                            let vv = vp[(y / 2) * vs + x / 2] as f32 - 128.0;
-                            let i = (oy * out_w + ox) * 3;
-                            rgb[i] = (yy + 1.5748 * vv).clamp(0.0, 255.0) as u8;
-                            rgb[i + 1] = (yy - 0.1873 * uu - 0.4681 * vv).clamp(0.0, 255.0) as u8;
-                            rgb[i + 2] = (yy + 1.8556 * uu).clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                    let image = egui::ColorImage::from_rgb([out_w, out_h], rgb);
-                    match &mut self.texture {
-                        Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                        None => {
-                            self.texture = Some(ctx.load_texture(
-                                "live-preview",
-                                image,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
-                    self.frames_decoded += 1;
-                    self.fps_window_frames += 1;
-                    let elapsed = self.fps_window_start.elapsed();
-                    if elapsed >= Duration::from_millis(500) {
-                        self.measured_fps = self.fps_window_frames as f32 / elapsed.as_secs_f32();
-                        self.fps_window_start = Instant::now();
-                        self.fps_window_frames = 0;
-                    }
-                }
+            Some(tray::TrayAction::Quit) => {
+                self.quitting = true;
+                link_core::log("quit from system tray");
+                terminate_process();
             }
-            Packet::AudioConfig {
-                sample_rate,
-                channels,
-            } => {
-                link_core::log(&format!("audio config {sample_rate} Hz {channels} ch"));
-                self.audio.configure(sample_rate, channels);
-            }
-            Packet::AudioFrame { pcm_s16le, .. } if self.audio_enabled => {
-                self.audio.push_pcm(pcm_s16le);
-            }
-            _ => {}
+            None => {}
         }
     }
 
@@ -614,8 +513,20 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe reapplies the OS theme; pin ours every frame.
         ctx.set_theme(egui::Theme::Dark);
+        self.poll_tray(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            arm_exit_watchdog();
+            if self.keep_in_tray && self.tray.is_some() && !self.quitting {
+                // Hide to the system tray instead of quitting: stream,
+                // OBS feed and audio keep running, preview decode pauses
+                // (poll_session sees `hidden`). Quit lives in the tray
+                // right-click menu.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden = true;
+                link_core::log("window hidden to system tray");
+            } else {
+                arm_exit_watchdog();
+            }
         }
         self.i18n.poll();
         self.poll_obs_plugin();
@@ -624,11 +535,18 @@ impl eframe::App for App {
         self.check_update();
         self.poll_update();
         self.poll_session(ctx);
-        if self.phase == Phase::Streaming || self.phase == Phase::Connecting {
-            ctx.request_repaint(); // smooth animations and 60fps preview
+        // Repaint policy: preview frames and worker events wake the UI
+        // themselves (request_repaint from the worker), so no continuous
+        // repaint while streaming. Connecting animates; idle and hidden
+        // states tick slowly. This was a full CPU core at 4K before.
+        if self.hidden {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.phase == Phase::Connecting || self.adb_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.phase == Phase::Streaming {
+            ctx.request_repaint_after(Duration::from_millis(500));
         } else {
-            // Gentle ambient animation in idle state without spinning CPU.
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         if self.preview_fullscreen {
@@ -860,7 +778,7 @@ impl App {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(self.i18n.t(status)).size(15.0));
                     }
-                    if let Ok(bind_error) = self.obs_bind_error.lock() {
+                    if let Ok(bind_error) = self.obs.bind_error.lock() {
                         if let Some(error) = &*bind_error {
                             ui.add_space(6.0);
                             ui.colored_label(
@@ -1039,6 +957,38 @@ impl App {
                         .color(theme::ON_SURFACE_VARIANT)
                         .size(15.0),
                     );
+                    ui.add_space(14.0);
+                    let mut keep_in_tray = self.keep_in_tray;
+                    if ui
+                        .checkbox(
+                            &mut keep_in_tray,
+                            egui::RichText::new(
+                                self.i18n
+                                    .t("Keep running in the system tray when the window is closed"),
+                            )
+                            .size(16.5),
+                        )
+                        .changed()
+                    {
+                        self.keep_in_tray = keep_in_tray;
+                        config::set_keep_in_tray(keep_in_tray);
+                    }
+                    ui.label(
+                        egui::RichText::new(self.i18n.t(
+                            "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.",
+                        ))
+                        .color(theme::ON_SURFACE_VARIANT)
+                        .size(15.0),
+                    );
+                    if self.tray.is_none() {
+                        ui.add_space(6.0);
+                        ui.colored_label(
+                            theme::WARNING,
+                            self.i18n.t(
+                                "System tray unavailable on this system: closing the window quits the app.",
+                            ),
+                        );
+                    }
                 });
                 return;
             }
@@ -1225,13 +1175,17 @@ impl App {
             } else {
                 theme::card(ui, |ui| {
                     ui.label(self.i18n.t("Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission."));
-                    let config = if self.frame_size.0 > 0 { "OK" } else { "-" };
+                    let config = if self.stats.frame_size.0 > 0 {
+                        "OK"
+                    } else {
+                        "-"
+                    };
                     ui.label(
                         self.i18n
                             .t("Video config: {} | frames received {} | decode errors {}")
                             .replacen("{}", config, 1)
-                            .replacen("{}", &self.frames_received.to_string(), 1)
-                            .replacen("{}", &self.decode_errors.to_string(), 1),
+                            .replacen("{}", &self.stats.frames_received.to_string(), 1)
+                            .replacen("{}", &self.stats.decode_errors.to_string(), 1),
                     );
                 });
             }
@@ -1246,11 +1200,11 @@ impl App {
                                 .t(self.transport.map(TransportKind::label).unwrap_or("USB")),
                             1,
                         )
-                        .replacen("{}", &self.frame_size.0.to_string(), 1)
-                        .replacen("{}", &self.frame_size.1.to_string(), 1)
-                        .replacen("{}", &self.stream_fps.to_string(), 1)
-                        .replacen("{:.0}", &format!("{:.0}", self.measured_fps), 1)
-                        .replacen("{}", &self.frames_decoded.to_string(), 1),
+                        .replacen("{}", &self.stats.frame_size.0.to_string(), 1)
+                        .replacen("{}", &self.stats.frame_size.1.to_string(), 1)
+                        .replacen("{}", &self.stats.stream_fps.to_string(), 1)
+                        .replacen("{:.0}", &format!("{:.0}", self.stats.measured_fps), 1)
+                        .replacen("{}", &self.stats.frames_decoded.to_string(), 1),
                 );
                 self.audio_toggle_button(ui);
                 if ui.button(self.i18n.t("Fullscreen")).clicked() {
@@ -1263,8 +1217,8 @@ impl App {
                     self.disconnect();
                 }
             });
-            if let Some(error) = self.audio.error() {
-                ui.colored_label(theme::WARNING, self.i18n.t(&error));
+            if let Some(error) = &self.audio_error {
+                ui.colored_label(theme::WARNING, self.i18n.t(error));
             }
             return;
         }
@@ -1299,9 +1253,13 @@ impl App {
                                             .unwrap_or("USB")),
                                         1,
                                     )
-                                    .replacen("{}", &self.frame_size.0.to_string(), 1)
-                                    .replacen("{}", &self.frame_size.1.to_string(), 1)
-                                    .replacen("{:.0}", &format!("{:.0}", self.measured_fps), 1),
+                                    .replacen("{}", &self.stats.frame_size.0.to_string(), 1)
+                                    .replacen("{}", &self.stats.frame_size.1.to_string(), 1)
+                                    .replacen(
+                                        "{:.0}",
+                                        &format!("{:.0}", self.stats.measured_fps),
+                                        1,
+                                    ),
                             )
                             .color(theme::ON_SURFACE_VARIANT),
                         );
@@ -1468,104 +1426,6 @@ fn open_url(url: &str) -> std::io::Result<()> {
         c
     };
     command.spawn().map(|_| ())
-}
-
-/// One OBS plugin client with its own bounded queue.
-struct ObsClient {
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-    /// True after a queue overflow: drop deltas until the next keyframe
-    /// instead of expelling the client for a momentary stall.
-    awaiting_keyframe: bool,
-}
-
-/// Shared OBS republisher state: clients plus the last video/audio Config,
-/// so a source added mid-stream can start decoding immediately.
-#[derive(Default)]
-struct ObsRepublisher {
-    clients: Vec<ObsClient>,
-    last_config: Option<Vec<u8>>,
-    last_audio_config: Option<Vec<u8>>,
-}
-
-impl ObsRepublisher {
-    fn publish(&mut self, message: &[u8], is_config: bool, is_key: bool, is_audio: bool) {
-        self.clients.retain_mut(|client| {
-            // Audio never depends on video keyframes: always forward it.
-            if client.awaiting_keyframe && !is_config && !is_key && !is_audio {
-                return true; // drop delta, keep client
-            }
-            match client.tx.try_send(message.to_vec()) {
-                Ok(()) => {
-                    if is_key || is_config {
-                        client.awaiting_keyframe = false;
-                    }
-                    true
-                }
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    client.awaiting_keyframe = true;
-                    true
-                }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
-            }
-        });
-    }
-}
-
-/// Local socket the OBS plugin connects to (127.0.0.1:8766). The desktop app
-/// owns the ADB connection; OBS only receives the republished packet stream
-/// (video and audio). New clients immediately get the cached Config and
-/// AudioConfig and trigger a keyframe request.
-type ObsRepublisherHandles = (
-    std::sync::Arc<std::sync::Mutex<ObsRepublisher>>,
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-    std::sync::Arc<std::sync::Mutex<Option<String>>>,
-);
-
-fn spawn_obs_republisher() -> ObsRepublisherHandles {
-    let republisher = std::sync::Arc::new(std::sync::Mutex::new(ObsRepublisher::default()));
-    let keyframe_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let bind_error = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let shared = republisher.clone();
-    let flag = keyframe_requested.clone();
-    let error_slot = bind_error.clone();
-    std::thread::spawn(move || {
-        let listener = match std::net::TcpListener::bind(("127.0.0.1", 8766)) {
-            Ok(listener) => listener,
-            Err(error) => {
-                if let Ok(mut slot) = error_slot.lock() {
-                    *slot = Some(error.to_string());
-                }
-                return;
-            }
-        };
-        for stream in listener.incoming().flatten() {
-            let _ = stream.set_nodelay(true);
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
-            if let Ok(mut state) = shared.lock() {
-                if let Some(config) = &state.last_config {
-                    let _ = tx.try_send(config.clone());
-                }
-                if let Some(config) = &state.last_audio_config {
-                    let _ = tx.try_send(config.clone());
-                }
-                state.clients.push(ObsClient {
-                    tx,
-                    awaiting_keyframe: true,
-                });
-            }
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            std::thread::spawn(move || {
-                use std::io::Write;
-                let mut stream = stream;
-                while let Ok(message) = rx.recv() {
-                    if stream.write_all(&message).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    (republisher, keyframe_requested, bind_error)
 }
 
 impl App {

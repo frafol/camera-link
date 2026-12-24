@@ -17,18 +17,19 @@ enum AudioCommand {
     Config { sample_rate: u32, channels: u8 },
     Pcm(Vec<u8>),
     SetEnabled(bool),
-    Stop,
 }
 
 /// Handle used by the UI thread; the actual stream lives on the audio thread.
 pub struct AudioPlayer {
-    tx: std::sync::mpsc::Sender<AudioCommand>,
+    tx: std::sync::mpsc::SyncSender<AudioCommand>,
     error: Arc<Mutex<Option<String>>>,
 }
 
 impl AudioPlayer {
     pub fn new() -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<AudioCommand>();
+        // Bounded: if playback stalls, audio chunks are dropped instead of
+        // queueing seconds of stale sound (and RAM).
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AudioCommand>(32);
         let error = Arc::new(Mutex::new(None));
         let thread_error = Arc::clone(&error);
         std::thread::spawn(move || audio_thread(rx, thread_error));
@@ -43,16 +44,11 @@ impl AudioPlayer {
     }
 
     pub fn push_pcm(&self, pcm_s16le: Vec<u8>) {
-        let _ = self.tx.send(AudioCommand::Pcm(pcm_s16le));
+        let _ = self.tx.try_send(AudioCommand::Pcm(pcm_s16le));
     }
 
     pub fn set_enabled(&self, enabled: bool) {
         let _ = self.tx.send(AudioCommand::SetEnabled(enabled));
-    }
-
-    /// Ends the current session's playback (stream dropped, queue cleared).
-    pub fn stop(&self) {
-        let _ = self.tx.send(AudioCommand::Stop);
     }
 
     /// Last playback problem as an i18n key, if any (e.g. no output device).
@@ -74,6 +70,8 @@ struct Playback {
     device_channels: usize,
     input: (u32, u8),
     resampler: Resampler,
+    /// Reused flat buffer of channel-mapped frames for the current chunk.
+    mapped: Vec<f32>,
 }
 
 fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCommand>, error: Arc<Mutex<Option<String>>>) {
@@ -116,14 +114,18 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCommand>, error: Arc<Mutex<Op
                     continue;
                 }
                 if let Some(playback) = &mut playback {
-                    let frames = decode_frames(&pcm, playback.input.1 as usize);
-                    let mapped: Vec<Vec<f32>> = frames
-                        .iter()
-                        .map(|frame| map_channels(frame, playback.device_channels))
-                        .collect();
-                    let samples = playback.resampler.process(&mapped);
+                    // Flat buffers reused across chunks: the old path
+                    // allocated one Vec per audio frame (960 allocations
+                    // per 20 ms chunk) plus clones in the resampler.
+                    decode_and_map(
+                        &pcm,
+                        playback.input.1 as usize,
+                        playback.device_channels,
+                        &mut playback.mapped,
+                    );
+                    let samples = playback.resampler.process(&playback.mapped);
                     if let Ok(mut queue) = playback.queue.lock() {
-                        queue.extend(samples);
+                        queue.extend(samples.iter().copied());
                         // Bound latency to about one second of audio.
                         let cap = (playback.device_rate as usize)
                             .saturating_mul(playback.device_channels)
@@ -144,10 +146,6 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCommand>, error: Arc<Mutex<Op
                         }
                     }
                 }
-            }
-            AudioCommand::Stop => {
-                playback = None;
-                set_error(&error, None);
             }
         }
     }
@@ -181,7 +179,8 @@ fn start_playback(sample_rate: u32, channels: u8) -> Result<Playback, String> {
         device_rate,
         device_channels,
         input: (sample_rate, channels),
-        resampler: Resampler::new(sample_rate, device_rate),
+        resampler: Resampler::new(sample_rate, device_rate, device_channels),
+        mapped: Vec::new(),
     })
 }
 
@@ -215,74 +214,71 @@ where
         .map_err(|_| "Could not start audio playback".to_string())
 }
 
-/// Splits interleaved s16le bytes into per-frame f32 samples in [-1, 1].
-/// A trailing partial sample or frame is ignored.
-fn decode_frames(pcm_s16le: &[u8], channels: usize) -> Vec<Vec<f32>> {
-    if channels == 0 {
-        return Vec::new();
+/// Decodes interleaved s16le PCM and maps it to the output channel count
+/// (mono duplicated, extra channels dropped, missing ones repeat the last)
+/// into a reused flat buffer. A trailing partial frame is ignored.
+fn decode_and_map(pcm_s16le: &[u8], channels: usize, out_channels: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if channels == 0 || out_channels == 0 {
+        return;
     }
-    pcm_s16le
-        .chunks_exact(2 * channels)
-        .map(|frame| {
-            frame
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|bytes| i16::from_le_bytes(*bytes) as f32 / 32768.0)
-                .collect()
-        })
-        .collect()
+    out.reserve(pcm_s16le.len() / (2 * channels) * out_channels);
+    for frame in pcm_s16le.chunks_exact(2 * channels) {
+        let mut last = 0.0f32;
+        for index in 0..out_channels {
+            if index < channels {
+                let bytes = [frame[index * 2], frame[index * 2 + 1]];
+                last = i16::from_le_bytes(bytes) as f32 / 32768.0;
+            }
+            out.push(last);
+        }
+    }
 }
 
-/// Maps one input frame to the output channel count: mono is duplicated,
-/// extra input channels are dropped, missing ones repeat the last channel.
-fn map_channels(frame: &[f32], out_channels: usize) -> Vec<f32> {
-    if frame.is_empty() || out_channels == 0 {
-        return vec![0.0; out_channels];
-    }
-    (0..out_channels)
-        .map(|index| frame[index.min(frame.len() - 1)])
-        .collect()
-}
-
-/// Streaming linear-interpolation resampler over mapped frames. State is
-/// kept across chunks so chunk boundaries do not click.
+/// Streaming linear-interpolation resampler over flat interleaved frames.
+/// State is kept across chunks so chunk boundaries do not click. Buffers
+/// are reused: no per-frame allocation.
 struct Resampler {
     step: f64,
-    buffer: VecDeque<Vec<f32>>,
+    channels: usize,
+    buffer: VecDeque<f32>,
     position: f64,
+    out: Vec<f32>,
 }
 
 impl Resampler {
-    fn new(in_rate: u32, out_rate: u32) -> Self {
+    fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
         Self {
             step: if out_rate == 0 {
                 1.0
             } else {
                 in_rate as f64 / out_rate as f64
             },
+            channels: channels.max(1),
             buffer: VecDeque::new(),
             position: 0.0,
+            out: Vec::new(),
         }
     }
 
-    fn process(&mut self, frames: &[Vec<f32>]) -> Vec<f32> {
-        self.buffer.extend(frames.iter().cloned());
-        let mut out = Vec::new();
-        while self.position + 1.0 < self.buffer.len() as f64 {
+    fn process(&mut self, frames: &[f32]) -> &[f32] {
+        self.buffer.extend(frames.iter().copied());
+        self.out.clear();
+        let total_frames = self.buffer.len() / self.channels;
+        while self.position + 1.0 < total_frames as f64 {
             let index = self.position.floor() as usize;
             let fraction = (self.position - index as f64) as f32;
-            let current = &self.buffer[index];
-            let next = &self.buffer[index + 1];
-            for (a, b) in current.iter().zip(next.iter()) {
-                out.push(a + (b - a) * fraction);
+            for channel in 0..self.channels {
+                let current = self.buffer[index * self.channels + channel];
+                let next = self.buffer[(index + 1) * self.channels + channel];
+                self.out.push(current + (next - current) * fraction);
             }
             self.position += self.step;
         }
-        let consumed = (self.position.floor() as usize).min(self.buffer.len());
-        self.buffer.drain(..consumed);
+        let consumed = (self.position.floor() as usize).min(total_frames);
+        self.buffer.drain(..consumed * self.channels);
         self.position -= consumed as f64;
-        out
+        &self.out
     }
 }
 
@@ -291,33 +287,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_s16le_frames() {
+    fn decodes_and_maps_s16le_frames() {
         let pcm = [0x00, 0x40, 0x00, 0xC0, 0xFF, 0x7F, 0x00];
-        let frames = decode_frames(&pcm, 2);
-        assert_eq!(frames.len(), 1);
-        assert!((frames[0][0] - 0.5).abs() < 0.001);
-        assert!((frames[0][1] + 0.5).abs() < 0.001);
-        assert!(decode_frames(&pcm, 0).is_empty());
-    }
-
-    #[test]
-    fn maps_mono_to_stereo_and_drops_extra_channels() {
-        assert_eq!(map_channels(&[0.25], 2), vec![0.25, 0.25]);
-        assert_eq!(map_channels(&[0.1, 0.2, 0.3], 2), vec![0.1, 0.2]);
-        assert_eq!(map_channels(&[], 2), vec![0.0, 0.0]);
+        let mut out = Vec::new();
+        decode_and_map(&pcm, 2, 2, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 0.001);
+        assert!((out[1] + 0.5).abs() < 0.001);
+        decode_and_map(&pcm, 0, 2, &mut out);
+        assert!(out.is_empty());
+        // Mono duplicated to stereo, extra channels dropped.
+        decode_and_map(&[0x00, 0x40], 1, 2, &mut out);
+        assert_eq!(out, vec![0.5, 0.5]);
+        decode_and_map(&pcm, 2, 1, &mut out);
+        assert_eq!(out.len(), 1);
     }
 
     #[test]
     fn resampler_keeps_rate_and_upsamples() {
-        let frames: Vec<Vec<f32>> = (0..100).map(|i| vec![i as f32]).collect();
-        let mut same = Resampler::new(48_000, 48_000);
-        let out = same.process(&frames);
+        let frames: Vec<f32> = (0..100).map(|i| i as f32).collect();
+        let mut same = Resampler::new(48_000, 48_000, 1);
+        let out = same.process(&frames).to_vec();
         assert_eq!(out.len(), 99);
         assert_eq!(out[0], 0.0);
         assert_eq!(out[98], 98.0);
 
-        let mut up = Resampler::new(24_000, 48_000);
-        let out = up.process(&frames);
+        let mut up = Resampler::new(24_000, 48_000, 1);
+        let out = up.process(&frames).to_vec();
         assert_eq!(out.len(), 198);
         assert!((out[1] - 0.5).abs() < 0.001);
     }

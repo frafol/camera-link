@@ -146,12 +146,56 @@ pub fn encode_packet(packet: &Packet) -> Vec<u8> {
     }
 }
 
-/// Encode one length-prefixed message for the bulk stream.
+/// Encode one length-prefixed message for the bulk stream. Single
+/// allocation: the payload is written straight after the length prefix
+/// instead of encoding into a temporary buffer and copying it again
+/// (a 4K keyframe is hundreds of KB, at 60 FPS that copy adds up).
 pub fn encode_message(packet: &Packet) -> Vec<u8> {
-    let payload = encode_packet(packet);
-    let mut out = Vec::with_capacity(4 + payload.len());
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(&payload);
+    let mut out = vec![0u8; 4];
+    match packet {
+        Packet::Config {
+            width,
+            height,
+            fps,
+            sps_pps,
+        } => {
+            out.reserve(6 + sps_pps.len());
+            out.push(PACKET_CONFIG);
+            out.extend_from_slice(&width.to_be_bytes());
+            out.extend_from_slice(&height.to_be_bytes());
+            out.push(*fps);
+            out.extend_from_slice(sps_pps);
+        }
+        Packet::Frame { key, pts_us, data } => {
+            out.reserve(9 + data.len());
+            out.push(if *key {
+                PACKET_KEY_FRAME
+            } else {
+                PACKET_DELTA_FRAME
+            });
+            out.extend_from_slice(&pts_us.to_be_bytes());
+            out.extend_from_slice(data);
+        }
+        Packet::AudioConfig {
+            sample_rate,
+            channels,
+        } => {
+            out.reserve(6);
+            out.push(PACKET_AUDIO_CONFIG);
+            out.extend_from_slice(&sample_rate.to_be_bytes());
+            out.push(*channels);
+        }
+        Packet::AudioFrame { pts_us, pcm_s16le } => {
+            out.reserve(9 + pcm_s16le.len());
+            out.push(PACKET_AUDIO_FRAME);
+            out.extend_from_slice(&pts_us.to_be_bytes());
+            out.extend_from_slice(pcm_s16le);
+        }
+        // Control packets are tiny; reuse the plain encoder for them.
+        other => out.extend_from_slice(&encode_packet(other)),
+    }
+    let len = (out.len() - 4) as u32;
+    out[..4].copy_from_slice(&len.to_be_bytes());
     out
 }
 
@@ -246,6 +290,10 @@ pub fn starts_message(bytes: &[u8]) -> bool {
 #[derive(Default)]
 pub struct MessageDecoder {
     buffer: Vec<u8>,
+    /// Read offset into `buffer`. Consumed messages advance the offset
+    /// instead of draining the front, which memmoved the whole remaining
+    /// backlog for every packet.
+    offset: usize,
 }
 
 impl MessageDecoder {
@@ -254,29 +302,35 @@ impl MessageDecoder {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        // Compact occasionally so the buffer cannot grow without bound.
+        if self.offset > 0 && (self.offset == self.buffer.len() || self.offset >= 256 * 1024) {
+            self.buffer.drain(..self.offset);
+            self.offset = 0;
+        }
         self.buffer.extend_from_slice(bytes);
     }
 
     /// Returns the next complete packet, if one is buffered.
     pub fn next_packet(&mut self) -> Result<Option<Packet>, ProtocolError> {
-        if self.buffer.len() < 4 {
+        let available = &self.buffer[self.offset..];
+        if available.len() < 4 {
             return Ok(None);
         }
-        let len = u32::from_be_bytes([
-            self.buffer[0],
-            self.buffer[1],
-            self.buffer[2],
-            self.buffer[3],
-        ]) as usize;
+        let len =
+            u32::from_be_bytes([available[0], available[1], available[2], available[3]]) as usize;
         if len == 0 || len > MAX_PACKET_BYTES {
             return Err(ProtocolError::PacketTooLarge(len));
         }
-        if self.buffer.len() < 4 + len {
+        if available.len() < 4 + len {
             return Ok(None);
         }
-        let payload = self.buffer[4..4 + len].to_vec();
-        self.buffer.drain(..4 + len);
-        decode_packet(&payload).map(Some)
+        let packet = decode_packet(&available[4..4 + len]);
+        self.offset += 4 + len;
+        if self.offset == self.buffer.len() {
+            self.buffer.clear();
+            self.offset = 0;
+        }
+        packet.map(Some)
     }
 }
 
