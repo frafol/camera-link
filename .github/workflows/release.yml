@@ -40,7 +40,7 @@ jobs:
             formats: dmg
             asset_glob: "target/release/*.dmg"
             asset_name: camera-link-macos-arm64.dmg
-          - os: macos-13
+          - os: macos-15-intel
             label: macos-x64
             formats: dmg
             asset_glob: "target/release/*.dmg"
@@ -154,7 +154,6 @@ jobs:
             for file in target/release/*.deb; do
               cp "$file" "dist/camera-link-linux-x64.deb"
             done
-            cp packaging/51-camera-link.rules dist/
           fi
           ls -la dist
       - name: Upload installer
