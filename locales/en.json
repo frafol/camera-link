@@ -93,5 +93,10 @@
   "No audio output device found": "No audio output device found",
   "Invalid audio format from phone": "Invalid audio format from phone",
   "Unsupported audio output format": "Unsupported audio output format",
-  "Could not start audio playback": "Could not start audio playback"
+  "Could not start audio playback": "Could not start audio playback",
+  "Open Camera Link": "Open Camera Link",
+  "Quit Camera Link": "Quit Camera Link",
+  "Keep running in the system tray when the window is closed": "Keep running in the system tray when the window is closed",
+  "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.": "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.",
+  "System tray unavailable on this system: closing the window quits the app.": "System tray unavailable on this system: closing the window quits the app."
 }

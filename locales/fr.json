@@ -93,5 +93,10 @@
   "No audio output device found": "Aucun périphérique de sortie audio trouvé",
   "Invalid audio format from phone": "Format audio invalide du téléphone",
   "Unsupported audio output format": "Format de sortie audio non pris en charge",
-  "Could not start audio playback": "Impossible de démarrer la lecture audio"
+  "Could not start audio playback": "Impossible de démarrer la lecture audio",
+  "Open Camera Link": "Ouvrir Camera Link",
+  "Quit Camera Link": "Quitter Camera Link",
+  "Keep running in the system tray when the window is closed": "Rester actif dans la zone de notification à la fermeture de la fenêtre",
+  "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.": "Le flux, le signal OBS et l'audio continuent en arrière-plan. Cliquez avec le bouton droit sur l'icône pour rouvrir Camera Link ou quitter vraiment.",
+  "System tray unavailable on this system: closing the window quits the app.": "Zone de notification indisponible sur ce système : fermer la fenêtre quitte l'application."
 }

@@ -27,6 +27,12 @@ platform-tools automatically.
    **Sources → + → Camera Link**.
 
 Keep the desktop app running while OBS uses the Camera Link source.
+Closing the window keeps Camera Link running in the system tray (the small
+icon near the clock/Wi-Fi) so the stream, OBS feed and audio continue in the
+background; right-click the tray icon to reopen it or quit for real. This
+can be turned off in **Settings**. On Linux the tray needs a panel that
+hosts StatusNotifier items (KDE, GNOME with an extension, most others);
+without one, closing the window quits the app.
 
 ## Transport and audio
 

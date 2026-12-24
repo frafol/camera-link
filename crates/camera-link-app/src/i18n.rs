@@ -22,50 +22,16 @@ pub struct I18n {
     pub downloading: bool,
 }
 
-fn config_path() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("APPDATA").map(|dir| {
-            std::path::PathBuf::from(dir)
-                .join("CameraLink")
-                .join("config.json")
-        })
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|home| {
-            std::path::PathBuf::from(home)
-                .join("Library/Application Support/CameraLink/config.json")
-        })
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
-            })
-            .map(|dir| dir.join("camera-link").join("config.json"))
-    }
-}
-
 fn saved_language() -> Option<String> {
-    let text = std::fs::read_to_string(config_path()?).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let code = value["language"].as_str()?;
+    let code = crate::config::get_string("language")?;
     LANGUAGES
         .iter()
         .any(|(known, _)| *known == code)
-        .then(|| code.to_string())
+        .then_some(code)
 }
 
 fn save_language(code: &str) {
-    if let Some(path) = config_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, format!("{{\"language\":\"{code}\"}}"));
-    }
+    crate::config::set("language", serde_json::Value::String(code.to_string()));
 }
 
 impl I18n {
