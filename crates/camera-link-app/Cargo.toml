@@ -3,7 +3,7 @@ name = "camera-link-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Camera Link desktop app: plug-and-play USB live view for the Camera app"
+description = "Camera Link desktop app: USB (ADB) live view with audio for the Camera app"
 
 [[bin]]
 name = "camera-link"
@@ -19,6 +19,7 @@ ureq = { version = "2", features = ["json"] }
 serde_json = "1"
 sha2 = "0.10"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+cpal = "0.15"
 
 
 [target.'cfg(windows)'.build-dependencies]
@@ -32,11 +33,11 @@ authors = ["Francesco"]
 publisher = "frafol"
 homepage = "https://github.com/frafol/camera-link"
 icons = ["icons/icon.png", "icons/icon.ico"]
-description = "Plug-and-play USB live view for the Camera app"
-long-description = "Connect your phone with a USB cable and see its camera on this computer, in the app or in OBS. No USB debugging and no tethering: Android Open Accessory transport with an ADB fallback."
+description = "USB (ADB) live view with audio for the Camera app"
+long-description = "Connect your phone with a USB cable and see its camera on this computer, in the app or in OBS, with phone microphone audio. Uses ADB (USB debugging on the phone); Android platform-tools are downloaded automatically when needed."
 
 [package.metadata.packager.deb]
-depends = ["libusb-1.0-0"]
+depends = ["libasound2"]
 
 [package.metadata.packager.nsis]
 installer-mode = "perMachine"

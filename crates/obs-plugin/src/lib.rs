@@ -1,11 +1,11 @@
 //! OBS Studio source plugin for Camera Link.
 //!
-//! The desktop app owns the USB connection (AOA or ADB fallback) and
-//! republishes the H.264 packet stream on a local TCP socket
+//! The desktop app owns the ADB connection and republishes the packet
+//! stream (H.264 video plus raw PCM audio) on a local TCP socket
 //! (127.0.0.1:8766, same length-prefixed protocol). This plugin connects to
-//! it, decodes, and exposes the frames as an OBS video source named
-//! "Camera Link". Keeping USB ownership in one process avoids the app and
-//! OBS fighting over the accessory interface.
+//! it, decodes, and exposes the result as an OBS source named "Camera Link"
+//! with video and audio. Keeping the phone connection in one process avoids
+//! the app and OBS fighting over it.
 //!
 //! The libobs registration lives behind the `obs` feature because it needs
 //! libobs headers for the target OBS version at build time (provided in CI);
@@ -32,11 +32,26 @@ pub struct VideoFrame {
     pub pts_us: i64,
 }
 
+/// One chunk of phone microphone audio: interleaved s16le PCM at
+/// `sample_rate` Hz (48 kHz) with `channels` channels (mono or stereo).
+pub struct AudioChunk {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub pts_us: i64,
+    pub pcm_s16le: Vec<u8>,
+}
+
+pub enum ReceiverEvent {
+    Video(VideoFrame),
+    Audio(AudioChunk),
+}
+
 pub struct FrameReceiver {
     stream: TcpStream,
     decoder: MessageDecoder,
     h264: Option<Decoder>,
     sps_pps: Vec<u8>,
+    audio_config: Option<(u32, u8)>,
 }
 
 impl FrameReceiver {
@@ -48,13 +63,16 @@ impl FrameReceiver {
             decoder: MessageDecoder::new(),
             h264: None,
             sps_pps: Vec::new(),
+            audio_config: None,
         })
     }
 
-    /// Reads until the next decoded frame is available. `Ok(None)` means
-    /// "no data yet" (read timeout): the connection is still alive and the
-    /// caller should retry. EOF and protocol errors return `Err`.
-    pub fn next_frame(&mut self) -> std::io::Result<Option<VideoFrame>> {
+    /// Reads until the next decoded video frame or audio chunk is
+    /// available. `Ok(None)` means "no data yet" (read timeout): the
+    /// connection is still alive and the caller should retry. EOF and
+    /// protocol errors return `Err`. Audio frames arriving before their
+    /// `AudioConfig` are dropped.
+    pub fn next_event(&mut self) -> std::io::Result<Option<ReceiverEvent>> {
         let mut chunk = [0u8; 64 * 1024];
         loop {
             match self.decoder.next_packet() {
@@ -64,7 +82,25 @@ impl FrameReceiver {
                 }
                 Ok(Some(Packet::Frame { key, pts_us, data })) => {
                     if let Some(frame) = self.decode(key, pts_us, &data) {
-                        return Ok(Some(frame));
+                        return Ok(Some(ReceiverEvent::Video(frame)));
+                    }
+                }
+                Ok(Some(Packet::AudioConfig {
+                    sample_rate,
+                    channels,
+                })) => {
+                    self.audio_config = Some((sample_rate, channels));
+                }
+                Ok(Some(Packet::AudioFrame { pts_us, pcm_s16le })) => {
+                    if let Some((sample_rate, channels)) = self.audio_config {
+                        if sample_rate > 0 && channels > 0 && !pcm_s16le.is_empty() {
+                            return Ok(Some(ReceiverEvent::Audio(AudioChunk {
+                                sample_rate,
+                                channels,
+                                pts_us,
+                                pcm_s16le,
+                            })));
+                        }
                     }
                 }
                 Ok(Some(_)) => {}

@@ -1,10 +1,10 @@
-//! ADB fallback transport.
+//! ADB transport (the only transport).
 //!
 //! Runs `adb forward tcp:<port> tcp:<port>` (the companion server lives on
 //! the phone) and connects to the phone's
 //! loopback companion WebSocket (`/companion`, no token: the server binds
 //! 127.0.0.1 only and is reachable solely through the cable). Requires USB
-//! debugging, which is exactly why this is the fallback and not the default.
+//! debugging enabled on the phone and the debugging prompt accepted.
 
 use crate::{LinkEvent, LinkSession, TransportKind};
 use link_protocol::{decode_packet, Packet};
@@ -171,7 +171,7 @@ fn run_forwarded(
             Err(e) => return Err(format!("companion handshake failed: {e}")),
         };
         if read == 0 {
-            return Err("phone closed the companion connection: on the phone, start Live in USB (ADB fallback) mode first, then connect from Camera Link".into());
+            return Err("phone closed the companion connection: on the phone, start Live in USB (ADB) mode first, then connect from Camera Link".into());
         }
         buffer.extend_from_slice(&chunk[..read]);
         if buffer.len() > 16 * 1024 && find(&buffer, b"\r\n\r\n").is_none() {

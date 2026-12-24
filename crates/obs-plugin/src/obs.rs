@@ -4,7 +4,7 @@
 //! `sizeof(struct obs_source_info)` is critical because `obs_register_source_s`
 //! rejects any struct larger than libobs expects.
 
-use super::FrameReceiver;
+use super::{FrameReceiver, ReceiverEvent};
 use std::ffi::{c_char, c_int, c_long, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -12,9 +12,15 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const OBS_SOURCE_VIDEO: u32 = 1 << 0;
+const OBS_SOURCE_AUDIO: u32 = 1 << 1;
 const OBS_SOURCE_ASYNC: u32 = 1 << 2;
 const OBS_SOURCE_DO_NOT_DUPLICATE: u32 = 1 << 7;
 const VIDEO_FORMAT_I420: c_int = 1;
+/// libobs `audio_format`: AUDIO_FORMAT_16BIT (interleaved s16).
+const AUDIO_FORMAT_16BIT: c_int = 2;
+/// libobs `speaker_layout` values.
+const SPEAKERS_MONO: c_int = 1;
+const SPEAKERS_STEREO: c_int = 2;
 const VIDEO_CS_709: c_int = 2;
 const VIDEO_RANGE_PARTIAL: c_int = 1;
 const OBS_ICON_TYPE_CAMERA: c_int = 9;
@@ -106,11 +112,24 @@ struct ObsSourceFrame {
     prev_frame: bool,
 }
 
+/// libobs `struct obs_source_audio` (obs.h). Field order matters:
+/// data, frames, speakers, format, samples_per_sec, timestamp.
+#[repr(C)]
+struct ObsSourceAudio {
+    data: [*const u8; 8],
+    frames: u32,
+    speakers: c_int,
+    format: c_int,
+    samples_per_sec: u32,
+    timestamp: u64,
+}
+
 extern "C" {
     // obs_register_source is a static inline in obs-source.h; the exported
     // symbol is obs_register_source_s(info, sizeof(info)).
     fn obs_register_source_s(info: *mut ObsSourceInfo, size: usize);
     fn obs_source_output_video(source: *mut c_void, frame: *const ObsSourceFrame);
+    fn obs_source_output_audio(source: *mut c_void, audio: *const ObsSourceAudio);
     fn video_format_get_parameters(
         space: c_int,
         range: c_int,
@@ -149,8 +168,43 @@ unsafe extern "C" fn create(_settings: *mut c_void, source: *mut c_void) -> *mut
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        match receiver.next_frame() {
-                            Ok(Some(frame)) => {
+                        match receiver.next_event() {
+                            Ok(Some(ReceiverEvent::Audio(chunk))) => {
+                                // libobs resamples/remixes to the OBS
+                                // output format; timestamps use arrival
+                                // time like video (phone pts has no shared
+                                // epoch with libobs).
+                                let speakers = match chunk.channels {
+                                    1 => SPEAKERS_MONO,
+                                    2 => SPEAKERS_STEREO,
+                                    _ => continue,
+                                };
+                                let frames = (chunk.pcm_s16le.len()
+                                    / (2 * chunk.channels as usize))
+                                    as u32;
+                                if frames == 0 {
+                                    continue;
+                                }
+                                let audio = ObsSourceAudio {
+                                    data: [
+                                        chunk.pcm_s16le.as_ptr(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                    ],
+                                    frames,
+                                    speakers,
+                                    format: AUDIO_FORMAT_16BIT,
+                                    samples_per_sec: chunk.sample_rate,
+                                    timestamp: os_gettime_ns(),
+                                };
+                                obs_source_output_audio(source, &audio);
+                            }
+                            Ok(Some(ReceiverEvent::Video(frame))) => {
                                 // Rotation changes frame dimensions: clear
                                 // the async source first so OBS adopts the
                                 // new aspect ratio instead of stretching
@@ -264,7 +318,7 @@ unsafe extern "C" fn get_height(data: *mut c_void) -> u32 {
 static mut SOURCE_INFO: ObsSourceInfo = ObsSourceInfo {
     id: b"camera_link_source\0".as_ptr().cast(),
     type_: 0, // OBS_SOURCE_TYPE_INPUT
-    output_flags: OBS_SOURCE_VIDEO | OBS_SOURCE_ASYNC | OBS_SOURCE_DO_NOT_DUPLICATE,
+    output_flags: OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_ASYNC | OBS_SOURCE_DO_NOT_DUPLICATE,
     get_name: Some(get_name),
     create: Some(create),
     destroy: Some(destroy),
@@ -355,7 +409,7 @@ pub extern "C" fn obs_module_name() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn obs_module_description() -> *const c_char {
-    b"Phone camera over USB via the Camera Link desktop app\0"
+    b"Phone camera and microphone over USB (ADB) via the Camera Link desktop app\0"
         .as_ptr()
         .cast()
 }
@@ -388,5 +442,13 @@ mod tests {
             std::mem::size_of::<ObsSourceInfo>()
         );
         assert_eq!(OBS_SOURCE_DO_NOT_DUPLICATE, 1 << 7);
+        assert_eq!(OBS_SOURCE_AUDIO, 1 << 1);
+        // obs_source_audio layout (obs.h): data[8], frames, speakers, format,
+        // samples_per_sec, timestamp (8-byte aligned at the end).
+        assert_eq!(offset_of!(ObsSourceAudio, frames), 8 * ptr);
+        assert_eq!(offset_of!(ObsSourceAudio, speakers), 8 * ptr + 4);
+        assert_eq!(offset_of!(ObsSourceAudio, format), 8 * ptr + 8);
+        assert_eq!(offset_of!(ObsSourceAudio, samples_per_sec), 8 * ptr + 12);
+        assert_eq!(offset_of!(ObsSourceAudio, timestamp), 8 * ptr + 16);
     }
 }

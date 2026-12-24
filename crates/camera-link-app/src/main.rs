@@ -3,16 +3,19 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 //!
 //! Material You styled egui interface: tonal surfaces, large radii, animated
-//! connection states. The phone is reached over Android Open Accessory with
-//! an ADB fallback; decoded frames are shown here and republished on a local
-//! socket for the OBS plugin.
+//! connection states. The phone is reached over ADB only (`adb forward` to
+//! its loopback WebSocket server; platform-tools are downloaded automatically
+//! when ADB is missing). Decoded video is shown here, phone microphone audio
+//! (raw PCM) is played locally, and both are republished on a local socket
+//! for the OBS plugin. Audio is ON by default; the toggle in the UI sends
+//! `SetAudioEnabled` to the phone on connect and on every change.
 
+mod audio;
 mod i18n;
 mod theme;
 
 use eframe::egui;
-use link_core::aoa::UsbCandidate;
-use link_core::{adb, aoa, update, LinkEvent, LinkSession, TransportKind};
+use link_core::{adb, update, LinkEvent, LinkSession, TransportKind};
 use link_protocol::{encode_message, Packet};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
@@ -46,10 +49,9 @@ fn main() -> eframe::Result {
     }
 }
 
-/// Ends the process without running DLL detach handlers or destructors. On
-/// Windows `std::process::exit` can deadlock while a USB thread is inside
-/// libusb/UsbDk (scan or connection in progress), leaving a windowless
-/// process behind.
+/// Ends the process without running DLL detach handlers or destructors, so
+/// background ADB/OBS/audio threads can never leave a windowless process
+/// behind after the window closes.
 fn terminate_process() -> ! {
     link_core::log("process terminating");
     #[cfg(target_os = "windows")]
@@ -79,7 +81,7 @@ fn terminate_process() -> ! {
 }
 
 /// Armed as soon as the window is asked to close: if the normal shutdown
-/// stalls (renderer or USB driver), the process is terminated anyway.
+/// stalls (renderer or a background thread), the process is terminated anyway.
 fn arm_exit_watchdog() {
     static ARMED: std::sync::Once = std::sync::Once::new();
     ARMED.call_once(|| {
@@ -103,7 +105,6 @@ enum Section {
 #[derive(PartialEq)]
 enum Phase {
     Idle,
-    Scanning,
     Connecting,
     Streaming,
 }
@@ -111,7 +112,6 @@ enum Phase {
 struct App {
     section: Section,
     phase: Phase,
-    candidates: Vec<UsbCandidate>,
     session: Option<LinkSession>,
     transport: Option<TransportKind>,
     device_name: String,
@@ -142,12 +142,12 @@ struct App {
     obs_status: Option<String>,
     obs_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     adb_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
-    driver_waiting: bool,
-    driver_waiting_since: Option<Instant>,
-    driver_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
-    pending_connect: Option<UsbCandidate>,
-    scan_rx: Option<std::sync::mpsc::Receiver<Result<Vec<UsbCandidate>, String>>>,
     connect_rx: Option<std::sync::mpsc::Receiver<Result<LinkSession, String>>>,
+    /// Phone microphone audio master switch (default ON). Sent to the phone
+    /// as `SetAudioEnabled` on connect and on every change; OFF also stops
+    /// audio towards OBS, because the phone stops sending it.
+    audio_enabled: bool,
+    audio: audio::AudioPlayer,
     preview_fullscreen: bool,
     video_window_open: bool,
 }
@@ -159,12 +159,11 @@ impl App {
         Self {
             section: Section::Devices,
             phase: Phase::Idle,
-            candidates: Vec::new(),
             session: None,
             transport: None,
             device_name: String::new(),
             status: i18n
-                .t("Connect your phone with a USB cable, then scan.")
+                .t("Connect your phone with a USB cable, enable USB debugging, then connect.")
                 .into(),
             error: None,
             decoder: None,
@@ -192,51 +191,36 @@ impl App {
             obs_status: None,
             obs_rx: None,
             adb_rx: None,
-            driver_waiting: false,
-            driver_waiting_since: None,
-            driver_rx: None,
-            pending_connect: None,
-            scan_rx: None,
             connect_rx: None,
+            audio_enabled: true,
+            audio: audio::AudioPlayer::new(),
             preview_fullscreen: false,
             video_window_open: false,
         }
     }
 
-    fn scan(&mut self) {
-        if self.scan_rx.is_some()
+    /// Direct ADB connection: makes sure platform-tools are available
+    /// (auto-download when ADB is not installed), then connects.
+    fn start_connect(&mut self) {
+        if self.adb_rx.is_some()
+            || self.connect_rx.is_some()
             || self.phase == Phase::Connecting
             || self.phase == Phase::Streaming
         {
             return;
         }
-        self.phase = Phase::Scanning;
-        self.error = None;
-        self.status = self.i18n.t("Scanning USB devices...").into();
         let (tx, rx) = std::sync::mpsc::channel();
-        self.scan_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(aoa::scan());
-        });
-    }
-
-    fn connect_aoa(&mut self, candidate: UsbCandidate) {
-        if self.connect_rx.is_some()
-            || self.phase == Phase::Connecting
-            || self.phase == Phase::Streaming
-        {
-            return;
-        }
+        self.adb_rx = Some(rx);
+        let i18n = self.i18n.snapshot();
+        self.status = self.i18n.t("Checking Android platform-tools...").into();
         self.error = None;
-        self.phase = Phase::Connecting;
-        self.status =
-            self.i18n
-                .t("Connecting to {} over USB...")
-                .replacen("{}", &candidate.name, 1);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.connect_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(aoa::connect(candidate));
+            let result = if adb::adb_available() {
+                Ok(adb::adb_program().into())
+            } else {
+                download_platform_tools(&i18n)
+            };
+            let _ = tx.send(result);
         });
     }
 
@@ -249,7 +233,7 @@ impl App {
         }
         self.error = None;
         self.phase = Phase::Connecting;
-        self.status = self.i18n.t("Connecting through ADB fallback...").into();
+        self.status = self.i18n.t("Connecting through ADB...").into();
         let (tx, rx) = std::sync::mpsc::channel();
         self.connect_rx = Some(rx);
         std::thread::spawn(move || {
@@ -257,40 +241,27 @@ impl App {
         });
     }
 
-    fn poll_usb_operations(&mut self) {
-        if let Some(rx) = &self.scan_rx {
-            match rx.try_recv() {
-                Ok(Ok(candidates)) => {
-                    self.scan_rx = None;
-                    self.candidates = candidates;
-                    self.phase = Phase::Idle;
-                    self.status = if self.candidates.is_empty() {
-                        self.i18n
-                            .t("No phone found. Check that the cable supports data and unlock the phone.")
-                            .into()
-                    } else {
-                        self.i18n
-                            .t("Found {} USB device(s). Select your phone to connect.")
-                            .replacen("{}", &self.candidates.len().to_string(), 1)
-                    };
-                }
-                Ok(Err(error)) => {
-                    self.scan_rx = None;
-                    self.phase = Phase::Idle;
-                    self.error = Some(self.i18n.t("USB scan failed: {}").replacen(
-                        "{}",
-                        &error.to_string(),
-                        1,
-                    ));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.scan_rx = None;
-                    self.phase = Phase::Idle;
-                    self.error = Some(self.i18n.t("USB scan stopped unexpectedly.").into());
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
+    fn set_audio_enabled(&mut self, enabled: bool) {
+        self.audio_enabled = enabled;
+        self.audio.set_enabled(enabled);
+        if let Some(session) = &self.session {
+            let _ = session.control.send(Packet::SetAudioEnabled(enabled));
         }
+    }
+
+    fn audio_toggle_button(&mut self, ui: &mut egui::Ui) {
+        let label = if self.audio_enabled {
+            "Audio: on"
+        } else {
+            "Audio: off"
+        };
+        if ui.button(self.i18n.t(label)).clicked() {
+            let enabled = !self.audio_enabled;
+            self.set_audio_enabled(enabled);
+        }
+    }
+
+    fn poll_connect(&mut self) {
         if let Some(rx) = &self.connect_rx {
             match rx.try_recv() {
                 Ok(Ok(session)) => {
@@ -345,8 +316,10 @@ impl App {
         if error.is_some() {
             self.error = error;
         }
+        self.audio.stop();
         if let Ok(mut republisher) = self.obs_republisher.lock() {
             republisher.last_config = None;
+            republisher.last_audio_config = None;
             for client in &mut republisher.clients {
                 client.awaiting_keyframe = true;
             }
@@ -384,8 +357,12 @@ impl App {
                         .t("Connected. Start LIVE on the phone if the picture is black.")
                         .into();
                     if let Some(session) = &self.session {
+                        let _ = session
+                            .control
+                            .send(Packet::SetAudioEnabled(self.audio_enabled));
                         let _ = session.control.send(Packet::RequestKeyframe);
                     }
+                    self.audio.set_enabled(self.audio_enabled);
                 }
                 LinkEvent::Packet(packet) => {
                     self.on_packet(ctx, packet, Some(index) == last_packet)
@@ -425,16 +402,28 @@ impl App {
 
     fn on_packet(&mut self, ctx: &egui::Context, packet: Packet, upload_texture: bool) {
         // Republish for the OBS plugin before decoding for the preview.
-        if matches!(packet, Packet::Config { .. } | Packet::Frame { .. }) {
+        // Audio packets are forwarded too, so OBS gets the phone microphone.
+        if matches!(
+            packet,
+            Packet::Config { .. }
+                | Packet::Frame { .. }
+                | Packet::AudioConfig { .. }
+                | Packet::AudioFrame { .. }
+        ) {
             let message = encode_message(&packet);
             let is_config = matches!(packet, Packet::Config { .. });
+            let is_audio_config = matches!(packet, Packet::AudioConfig { .. });
             let is_key = matches!(packet, Packet::Frame { key: true, .. });
+            let is_audio = matches!(packet, Packet::AudioFrame { .. });
             if let Ok(mut republisher) = self.obs_republisher.lock() {
                 if is_config {
                     // Cached so an OBS source added mid-stream can start.
                     republisher.last_config = Some(message.clone());
                 }
-                republisher.publish(&message, is_config, is_key);
+                if is_audio_config {
+                    republisher.last_audio_config = Some(message.clone());
+                }
+                republisher.publish(&message, is_config || is_audio_config, is_key, is_audio);
             }
         }
         match packet {
@@ -522,6 +511,16 @@ impl App {
                     }
                 }
             }
+            Packet::AudioConfig {
+                sample_rate,
+                channels,
+            } => {
+                link_core::log(&format!("audio config {sample_rate} Hz {channels} ch"));
+                self.audio.configure(sample_rate, channels);
+            }
+            Packet::AudioFrame { pcm_s16le, .. } if self.audio_enabled => {
+                self.audio.push_pcm(pcm_s16le);
+            }
             _ => {}
         }
     }
@@ -607,7 +606,7 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Ensure background USB/OBS threads never keep the process alive
+        // Ensure background ADB/OBS/audio threads never keep the process alive
         // in Task Manager after the window is closed.
         terminate_process();
     }
@@ -620,17 +619,12 @@ impl eframe::App for App {
         }
         self.i18n.poll();
         self.poll_obs_plugin();
-        self.poll_usb_operations();
-        self.poll_driver_result();
+        self.poll_connect();
         self.poll_adb_download();
         self.check_update();
         self.poll_update();
         self.poll_session(ctx);
-        if self.phase == Phase::Streaming
-            || self.phase == Phase::Connecting
-            || self.phase == Phase::Scanning
-            || self.driver_waiting
-        {
+        if self.phase == Phase::Streaming || self.phase == Phase::Connecting {
             ctx.request_repaint(); // smooth animations and 60fps preview
         } else {
             // Gentle ambient animation in idle state without spinning CPU.
@@ -725,9 +719,7 @@ impl App {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let streaming = self.phase == Phase::Streaming;
-                let busy = self.phase == Phase::Scanning
-                    || self.phase == Phase::Connecting
-                    || self.driver_waiting;
+                let busy = self.phase == Phase::Connecting || self.adb_rx.is_some();
                 let (dot_color, pill_bg, status_label) = if streaming {
                     (theme::SUCCESS, theme::SUCCESS_CONTAINER, "Live")
                 } else if busy {
@@ -851,7 +843,7 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(self.i18n.t(
-                            "The desktop app owns the USB connection and passes frames to the plugin over a local socket: app and OBS never fight over the phone.",
+                            "The desktop app owns the ADB connection and passes video and audio to the plugin over a local socket: app and OBS never fight over the phone.",
                         ))
                         .color(theme::ON_SURFACE_VARIANT),
                     );
@@ -996,7 +988,7 @@ impl App {
                             .size(20.0),
                     );
                     ui.add_space(6.0);
-                    ui.label(self.i18n.t("No live video yet. Connect your phone, open Camera -> LIVE -> USB (Camera Link), then start transmission."));
+                    ui.label(self.i18n.t("No live video yet. Connect your phone, open Camera -> LIVE -> USB (ADB), then start transmission."));
                     ui.add_space(8.0);
                     if theme::filled_button(ui, self.i18n.t("Go to devices")).clicked() {
                         self.section = Section::Devices;
@@ -1065,8 +1057,7 @@ impl App {
             egui::Stroke::new(1.0, theme::OUTLINE_VARIANT),
             egui::StrokeKind::Inside,
         );
-        let active_anim =
-            self.phase == Phase::Scanning || self.phase == Phase::Connecting || self.driver_waiting;
+        let active_anim = self.phase == Phase::Connecting || self.adb_rx.is_some();
         let streaming = self.phase == Phase::Streaming;
         let center = egui::pos2(hero.left() + 76.0, hero.center().y);
         // Soft radial ambient glow behind the lens mark.
@@ -1104,7 +1095,7 @@ impl App {
                 ),
             );
         }
-        // Rotating orbital highlight when scanning, connecting, or installing driver.
+        // Rotating orbital highlight while connecting.
         if active_anim {
             let angle = time * 3.8;
             let orbit_r = 35.0;
@@ -1135,7 +1126,7 @@ impl App {
             self.i18n.t(if narrow {
                 "USB live view"
             } else {
-                "USB live view | plug & play | no tethering"
+                "USB live view | ADB | video + audio"
             }),
             egui::FontId::proportional(15.5),
             theme::ON_SURFACE_VARIANT,
@@ -1150,9 +1141,7 @@ impl App {
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let busy = self.phase == Phase::Scanning
-                        || self.phase == Phase::Connecting
-                        || self.driver_waiting;
+                    let busy = self.phase == Phase::Connecting || self.adb_rx.is_some();
                     let pulse = ctx.animate_value_with_time(
                         egui::Id::new("status-pulse"),
                         if streaming {
@@ -1177,10 +1166,7 @@ impl App {
                         .circle_filled(rect.center(), 4.5 + pulse * 1.8, dot_color);
                     ui.label(egui::RichText::new(self.i18n.t(&self.status)).size(15.5));
                 });
-                if self.phase == Phase::Scanning
-                    || self.phase == Phase::Connecting
-                    || self.driver_waiting
-                {
+                if self.phase == Phase::Connecting || self.adb_rx.is_some() {
                     ui.add_space(6.0);
                     let (bar_rect, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 4.0),
@@ -1239,12 +1225,10 @@ impl App {
             } else {
                 theme::card(ui, |ui| {
                     ui.label(self.i18n.t("Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission."));
-                    let kb = aoa::RX_BYTES.load(std::sync::atomic::Ordering::Relaxed) / 1024;
                     let config = if self.frame_size.0 > 0 { "OK" } else { "-" };
                     ui.label(
                         self.i18n
-                            .t("USB data {} KB | video config: {} | frames received {} | decode errors {}")
-                            .replacen("{}", &kb.to_string(), 1)
+                            .t("Video config: {} | frames received {} | decode errors {}")
                             .replacen("{}", config, 1)
                             .replacen("{}", &self.frames_received.to_string(), 1)
                             .replacen("{}", &self.decode_errors.to_string(), 1),
@@ -1268,6 +1252,7 @@ impl App {
                         .replacen("{:.0}", &format!("{:.0}", self.measured_fps), 1)
                         .replacen("{}", &self.frames_decoded.to_string(), 1),
                 );
+                self.audio_toggle_button(ui);
                 if ui.button(self.i18n.t("Fullscreen")).clicked() {
                     self.preview_fullscreen = true;
                 }
@@ -1278,6 +1263,9 @@ impl App {
                     self.disconnect();
                 }
             });
+            if let Some(error) = self.audio.error() {
+                ui.colored_label(theme::WARNING, self.i18n.t(&error));
+            }
             return;
         }
         if self.phase == Phase::Streaming {
@@ -1318,6 +1306,7 @@ impl App {
                             .color(theme::ON_SURFACE_VARIANT),
                         );
                     });
+                    self.audio_toggle_button(ui);
                     if theme::filled_button(ui, self.i18n.t("Open preview")).clicked() {
                         self.section = Section::Preview;
                     }
@@ -1344,11 +1333,11 @@ impl App {
         let compact = ui.available_width() < 760.0;
         let steps = [
             ("1", "Connect the cable",
-             "Plug the phone into this computer. USB debugging stays off; the phone will ask to allow the Camera Link accessory."),
+             "Plug the phone into this computer and enable USB debugging in Android developer options. Accept the debugging prompt on the phone."),
             ("2", "Start LIVE on the phone",
-             "Open Camera, choose LIVE, then USB (Camera Link). Follow the tutorial on the phone."),
+             "Open Camera, choose LIVE, then USB (ADB). Follow the tutorial on the phone."),
             ("3", "Watch here or in OBS",
-             "Add the Camera Link source in OBS, or keep this window open for the preview."),
+             "Add the Camera Link source in OBS, or keep this window open for the preview. Phone audio plays here and in OBS; use the audio toggle to mute it."),
         ];
         if compact {
             for (number, title, body) in steps {
@@ -1395,169 +1384,55 @@ impl App {
         ui.add_space(12.0);
 
         ui.horizontal_wrapped(|ui| {
-            let scan_label = if self.phase == Phase::Scanning {
-                "Scanning..."
+            let connect_label = if self.phase == Phase::Connecting || self.adb_rx.is_some() {
+                "Connecting..."
             } else {
-                "Scan for phone"
+                "Connect via ADB"
             };
             if ui
                 .add_enabled(
-                    self.phase != Phase::Scanning
-                        && self.phase != Phase::Connecting
+                    self.phase != Phase::Connecting
                         && self.phase != Phase::Streaming
-                        && !self.driver_waiting,
+                        && self.adb_rx.is_none(),
                     egui::Button::new(
-                        egui::RichText::new(self.i18n.t(scan_label))
+                        egui::RichText::new(self.i18n.t(connect_label))
                             .strong()
                             .color(theme::ON_PRIMARY),
                     )
                     .fill(theme::PRIMARY)
                     .stroke(egui::Stroke::NONE)
                     .corner_radius(egui::CornerRadius::same(20))
-                    .min_size(egui::vec2(168.0, 44.0)),
+                    .min_size(egui::vec2(200.0, 44.0)),
                 )
                 .clicked()
             {
-                self.scan();
+                self.start_connect();
             }
-            if ui
-                .add_enabled(
-                    self.phase != Phase::Connecting
-                        && self.phase != Phase::Streaming
-                        && !self.driver_waiting
-                        && self.adb_rx.is_none(),
-                    egui::Button::new(
-                        egui::RichText::new(self.i18n.t("Use ADB fallback instead"))
-                            .color(theme::ON_SURFACE)
-                            .size(15.5),
-                    )
-                    .fill(theme::SURFACE_CONTAINER_HIGH)
-                    .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                    .corner_radius(egui::CornerRadius::same(20))
-                    .min_size(egui::vec2(0.0, 44.0)),
-                )
-                .clicked()
-            {
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.adb_rx = Some(rx);
-                let i18n = self.i18n.snapshot();
-                self.status = self.i18n.t("Checking Android platform-tools...").into();
-                self.error = None;
-                std::thread::spawn(move || {
-                    let result = if adb::adb_available() {
-                        Ok(adb::adb_program().into())
-                    } else {
-                        download_platform_tools(&i18n)
-                    };
-                    let _ = tx.send(result);
-                });
-            }
+            self.audio_toggle_button(ui);
         });
         ui.add_space(10.0);
-
-        if self.candidates.is_empty() && self.phase != Phase::Scanning {
-            theme::card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    theme::badge(
-                        ui,
-                        self.i18n.t("USB"),
-                        theme::PRIMARY_CONTAINER,
-                        theme::PRIMARY,
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::badge(
+                    ui,
+                    self.i18n.t("USB"),
+                    theme::PRIMARY_CONTAINER,
+                    theme::PRIMARY,
+                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(self.i18n.t("ADB connection")).strong(),
                     );
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(self.i18n.t("No phone detected yet")).strong(),
-                        );
-                        ui.label(
-                            egui::RichText::new(
-                                self.i18n
-                                    .t("Unlock the phone, use a USB data cable, then scan again."),
-                            )
-                            .color(theme::ON_SURFACE_VARIANT),
-                        );
-                    });
+                    ui.label(
+                        egui::RichText::new(
+                            self.i18n
+                                .t("If ADB is not installed, Camera Link downloads Android platform-tools automatically. On the phone, enable USB debugging and start LIVE in USB (ADB) mode."),
+                        )
+                        .color(theme::ON_SURFACE_VARIANT),
+                    );
                 });
             });
-        }
-        let candidates = self.candidates.clone();
-        for candidate in candidates {
-            theme::card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    theme::badge(
-                        ui,
-                        self.i18n.t("USB"),
-                        theme::PRIMARY_CONTAINER,
-                        theme::PRIMARY,
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&candidate.name).strong().size(16.5));
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{:04x}:{:04x}",
-                                    candidate.vid, candidate.pid
-                                ))
-                                .color(theme::ON_SURFACE_VARIANT)
-                                .small(),
-                            );
-                            if candidate.already_accessory {
-                                theme::badge(
-                                    ui,
-                                    self.i18n.t("Accessory mode"),
-                                    theme::SUCCESS_CONTAINER,
-                                    theme::SUCCESS,
-                                );
-                            } else if candidate.needs_driver_setup && cfg!(target_os = "windows") {
-                                theme::badge(
-                                    ui,
-                                    self.i18n.t("Auto-driver on connect"),
-                                    theme::SURFACE_CONTAINER_HIGH,
-                                    theme::WARNING,
-                                );
-                            } else {
-                                theme::badge(
-                                    ui,
-                                    self.i18n.t("Ready"),
-                                    theme::SUCCESS_CONTAINER,
-                                    theme::SUCCESS,
-                                );
-                            }
-                        });
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let connect_label = if self.driver_waiting {
-                            "Installing driver..."
-                        } else {
-                            "Connect"
-                        };
-                        if ui
-                            .add_enabled(
-                                self.phase != Phase::Connecting
-                                    && self.phase != Phase::Streaming
-                                    && !self.driver_waiting,
-                                egui::Button::new(
-                                    egui::RichText::new(self.i18n.t(connect_label))
-                                        .strong()
-                                        .color(theme::ON_PRIMARY),
-                                )
-                                .fill(theme::PRIMARY)
-                                .stroke(egui::Stroke::NONE)
-                                .corner_radius(egui::CornerRadius::same(20))
-                                .min_size(egui::vec2(120.0, 40.0)),
-                            )
-                            .clicked()
-                        {
-                            if candidate.needs_driver_setup && cfg!(target_os = "windows") {
-                                self.install_windows_driver_and_connect(candidate.clone());
-                            } else {
-                                self.connect_aoa(candidate.clone());
-                            }
-                        }
-                    });
-                });
-            });
-            ui.add_space(6.0);
-        }
+        });
         ui.add_space(12.0);
         ui.label(
             egui::RichText::new(
@@ -1603,18 +1478,20 @@ struct ObsClient {
     awaiting_keyframe: bool,
 }
 
-/// Shared OBS republisher state: clients plus the last Config, so a source
-/// added mid-stream can start decoding immediately.
+/// Shared OBS republisher state: clients plus the last video/audio Config,
+/// so a source added mid-stream can start decoding immediately.
 #[derive(Default)]
 struct ObsRepublisher {
     clients: Vec<ObsClient>,
     last_config: Option<Vec<u8>>,
+    last_audio_config: Option<Vec<u8>>,
 }
 
 impl ObsRepublisher {
-    fn publish(&mut self, message: &[u8], is_config: bool, is_key: bool) {
+    fn publish(&mut self, message: &[u8], is_config: bool, is_key: bool, is_audio: bool) {
         self.clients.retain_mut(|client| {
-            if client.awaiting_keyframe && !is_config && !is_key {
+            // Audio never depends on video keyframes: always forward it.
+            if client.awaiting_keyframe && !is_config && !is_key && !is_audio {
                 return true; // drop delta, keep client
             }
             match client.tx.try_send(message.to_vec()) {
@@ -1635,8 +1512,9 @@ impl ObsRepublisher {
 }
 
 /// Local socket the OBS plugin connects to (127.0.0.1:8766). The desktop app
-/// owns USB; OBS only receives the republished packet stream. New clients
-/// immediately get the cached Config and trigger a keyframe request.
+/// owns the ADB connection; OBS only receives the republished packet stream
+/// (video and audio). New clients immediately get the cached Config and
+/// AudioConfig and trigger a keyframe request.
 type ObsRepublisherHandles = (
     std::sync::Arc<std::sync::Mutex<ObsRepublisher>>,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1667,6 +1545,9 @@ fn spawn_obs_republisher() -> ObsRepublisherHandles {
                 if let Some(config) = &state.last_config {
                     let _ = tx.try_send(config.clone());
                 }
+                if let Some(config) = &state.last_audio_config {
+                    let _ = tx.try_send(config.clone());
+                }
                 state.clients.push(ObsClient {
                     tx,
                     awaiting_keyframe: true,
@@ -1687,108 +1568,7 @@ fn spawn_obs_republisher() -> ObsRepublisherHandles {
     (republisher, keyframe_requested, bind_error)
 }
 
-/// Official Red Hat / Daynix UsbDk 1.0.22 x64 MSI installer. UsbDk is a signed
-/// Windows USB filter driver that lets libusb talk to Android phones (both in
-/// normal mode and after AOA re-enumeration) silently without replacing MTP or
-/// ADB drivers. SHA-256 pinned from the official GitHub release asset.
-const USBDK_MSI_URL: &str =
-    "https://github.com/daynix/UsbDk/releases/download/v1.00-22/UsbDk_1.0.22_x64.msi";
-const USBDK_MSI_SHA256: &str = "91f6f695e1e13c656024e6d3b55620bf08d8835ef05ee0496935ba6bb62466a5";
-
-fn usbdk_verified(bytes: &[u8]) -> bool {
-    use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(bytes)) == USBDK_MSI_SHA256
-}
-
-fn download_and_install_usbdk(i18n: &i18n::I18n) -> Result<(), String> {
-    let path = std::env::temp_dir().join("UsbDk_1.0.22_x64.msi");
-    let cached_ok = std::fs::read(&path)
-        .map(|b| usbdk_verified(&b))
-        .unwrap_or(false);
-    if !cached_ok {
-        let mut bytes = Vec::new();
-        ureq::get(USBDK_MSI_URL)
-            .set("User-Agent", "Camera-Link-DriverSetup")
-            .timeout(Duration::from_secs(60))
-            .call()
-            .map_err(|error| {
-                i18n.t("UsbDk driver download failed: {}")
-                    .replacen("{}", &error.to_string(), 1)
-            })?
-            .into_reader()
-            .take(64 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
-            return Err(i18n.t("UsbDk installer size is invalid").into());
-        }
-        if !usbdk_verified(&bytes) {
-            return Err(i18n
-                .t("UsbDk SHA-256 mismatch against the pinned digest; discarded")
-                .into());
-        }
-        let temporary = path.with_extension("msi.download");
-        std::fs::write(&temporary, &bytes).map_err(|error| error.to_string())?;
-        let _ = std::fs::remove_file(&path);
-        std::fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let path_escaped = path.display().to_string().replace('\'', "''");
-        let script = format!(
-            "Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','\"{path_escaped}\"','/qn','/norestart' -Verb RunAs -Wait -PassThru | ForEach-Object {{ exit $_.ExitCode }}"
-        );
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output()
-            .map_err(|e| {
-                i18n.t("Could not start silent driver installer: {}")
-                    .replacen("{}", &e.to_string(), 1)
-            })?;
-        let code = output.status.code().unwrap_or(-1);
-        if code == 0 {
-            Ok(())
-        } else if code == 3010 || code == 1641 {
-            // ERROR_SUCCESS_REBOOT_REQUIRED (3010) / ERROR_SUCCESS_REBOOT_INITIATED (1641)
-            Err(i18n.t("UsbDk driver installed successfully. Restart your computer once to complete setup, then connect your phone (or use ADB fallback in the meantime).").into())
-        } else {
-            Err(i18n.t("Administrator prompt was cancelled or UsbDk installation failed. Click Connect to retry.").into())
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Err(i18n.t("Driver setup is only needed on Windows.").into())
-    }
-}
-
 impl App {
-    fn install_windows_driver_and_connect(&mut self, candidate: UsbCandidate) {
-        #[cfg(target_os = "windows")]
-        {
-            self.pending_connect = Some(candidate);
-            self.driver_waiting = true;
-            self.driver_waiting_since = Some(Instant::now());
-            self.error = None;
-            self.status = self
-                .i18n
-                .t("Downloading & installing USB driver (UsbDk) silently... Approve the Windows prompt if asked.")
-                .into();
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.driver_rx = Some(rx);
-            let i18n = self.i18n.snapshot();
-            std::thread::spawn(move || {
-                let _ = tx.send(download_and_install_usbdk(&i18n));
-            });
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.connect_aoa(candidate);
-        }
-    }
-
     fn download_obs_plugin(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.obs_rx = Some(rx);
@@ -1993,71 +1773,6 @@ fn download_platform_tools(i18n: &i18n::I18n) -> Result<std::path::PathBuf, Stri
 }
 
 impl App {
-    fn poll_driver_result(&mut self) {
-        if !self.driver_waiting {
-            return;
-        }
-        if let Some(rx) = &self.driver_rx {
-            match rx.try_recv() {
-                Ok(Ok(())) => {
-                    self.driver_waiting = false;
-                    self.driver_waiting_since = None;
-                    self.driver_rx = None;
-                    self.error = None;
-                    for c in &mut self.candidates {
-                        c.needs_driver_setup = false;
-                    }
-                    if let Some(mut candidate) = self.pending_connect.take() {
-                        candidate.needs_driver_setup = false;
-                        self.status = self
-                            .i18n
-                            .t("USB driver ready. Connecting to {}...")
-                            .replacen("{}", &candidate.name, 1);
-                        self.connect_aoa(candidate);
-                    } else {
-                        self.status = self
-                            .i18n
-                            .t("USB driver ready. Click Connect to start.")
-                            .into();
-                        self.scan();
-                    }
-                    return;
-                }
-                Ok(Err(error)) => {
-                    self.driver_waiting = false;
-                    self.driver_waiting_since = None;
-                    self.driver_rx = None;
-                    self.pending_connect = None;
-                    self.error = Some(error);
-                    return;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.driver_waiting = false;
-                    self.driver_waiting_since = None;
-                    self.driver_rx = None;
-                    self.pending_connect = None;
-                    self.error = Some(self.i18n.t("Driver setup stopped unexpectedly.").into());
-                    return;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if self
-            .driver_waiting_since
-            .is_some_and(|since| since.elapsed() > Duration::from_secs(300))
-        {
-            self.driver_waiting = false;
-            self.driver_waiting_since = None;
-            self.driver_rx = None;
-            self.pending_connect = None;
-            self.error = Some(
-                self.i18n
-                    .t("Driver setup timed out after 5 minutes. Click Connect to retry.")
-                    .into(),
-            );
-        }
-    }
-
     fn poll_adb_download(&mut self) {
         if let Some(rx) = &self.adb_rx {
             match rx.try_recv() {

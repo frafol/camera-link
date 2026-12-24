@@ -1,4 +1,0 @@
-# Camera Link: allow the desktop app to claim the Android accessory interface
-# (Google VID 18d1, accessory PIDs 2d00/2d01) without root.
-SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d00", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d01", MODE="0660", TAG+="uaccess"
