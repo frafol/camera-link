@@ -25,7 +25,7 @@
   "Waiting for video...": "En attente de la vidéo...",
   "Go to devices": "Aller aux appareils",
   "Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission.": "Connecté - en attente de la première image. Sur le téléphone, ouvrez LIVE et lancez la transmission USB.",
-  "{} | {} | {}x{} | target {} FPS | decoded {:.0} FPS | {} frames": "{} | {} | {}x{} | cible {} FPS | décodés {:.0} FPS | {} images",
+  "{} | {} | {}x{} | target {} FPS | received {:.0} FPS | preview {:.0} FPS | {} Mbps | {} frames": "{} | {} | {}x{} | cible {} FPS | reçus {:.0} FPS | aperçu {:.0} FPS | {} Mbps | {} images",
   "Fullscreen": "Plein écran",
   "Open video window": "Ouvrir la fenêtre vidéo",
   "Disconnect": "Déconnecter",
@@ -98,5 +98,10 @@
   "Quit Camera Link": "Quitter Camera Link",
   "Keep running in the system tray when the window is closed": "Rester actif dans la zone de notification à la fermeture de la fenêtre",
   "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.": "Le flux, le signal OBS et l'audio continuent en arrière-plan. Cliquez avec le bouton droit sur l'icône pour rouvrir Camera Link ou quitter vraiment.",
-  "System tray unavailable on this system: closing the window quits the app.": "Zone de notification indisponible sur ce système : fermer la fenêtre quitte l'application."
+  "System tray unavailable on this system: closing the window quits the app.": "Zone de notification indisponible sur ce système : fermer la fenêtre quitte l'application.",
+  "Stream quality": "Qualité du flux",
+  "Data saver": "Économie de données",
+  "Balanced (recommended)": "Équilibrée (recommandée)",
+  "High": "Élevée",
+  "Encoder bitrate sent to the phone for the current format. Balanced matches the recommended bitrate for the resolution and frame rate; High uses more USB bandwidth for a cleaner picture.": "Débit de l'encodeur envoyé au téléphone pour le format actuel. Équilibrée utilise le débit recommandé pour la résolution et la fréquence d'images ; Élevée utilise plus de bande passante USB pour une image plus propre."
 }

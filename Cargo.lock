@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "camera-link-app"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "cpal",
  "eframe",
@@ -680,6 +680,7 @@ dependencies = [
  "link-core",
  "link-protocol",
  "openh264",
+ "raw-window-handle",
  "serde_json",
  "sha2",
  "tray-icon",
@@ -2223,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "link-core"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "link-protocol",
  "serde",
@@ -2233,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "link-protocol"
-version = "0.2.14"
+version = "0.2.15"
 
 [[package]]
 name = "linux-raw-sys"

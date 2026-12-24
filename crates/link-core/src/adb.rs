@@ -39,10 +39,13 @@ pub fn adb_available() -> bool {
 }
 
 /// Bounded packet queue between the ADB reader thread and the consumer.
-/// Unbounded, a slow consumer (4K decode) turned into unbounded RAM and
-/// seconds of latency; bounded, excess delta frames are dropped instead
-/// and the stream resynchronises on the next keyframe.
-pub const EVENT_QUEUE_CAPACITY: usize = 90;
+/// Unbounded, a slow consumer turned into unbounded RAM and seconds of
+/// latency; bounded, excess delta frames are dropped instead and the
+/// stream resynchronises on the next keyframe. The consumer only
+/// forwards (decode runs on its own thread), so this depth absorbs
+/// bursts and keyframe spikes at 4K60 without dropping deltas in
+/// normal operation.
+pub const EVENT_QUEUE_CAPACITY: usize = 180;
 
 pub fn connect(port: u16) -> Result<LinkSession, String> {
     let (event_tx, event_rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);

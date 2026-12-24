@@ -20,6 +20,9 @@ serde_json = "1"
 sha2 = "0.10"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 cpal = "0.15"
+# Same version eframe uses: captures the native window handle so the
+# tray can restore the window while the UI loop is not running.
+raw-window-handle = "0.6"
 
 
 [target.'cfg(windows)'.build-dependencies]

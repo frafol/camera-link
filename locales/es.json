@@ -25,7 +25,7 @@
   "Waiting for video...": "Esperando vídeo...",
   "Go to devices": "Ir a dispositivos",
   "Connected - waiting for the first frame. On the phone, open LIVE and start USB transmission.": "Conectado - esperando el primer fotograma. En el teléfono, abre LIVE e inicia la transmisión USB.",
-  "{} | {} | {}x{} | target {} FPS | decoded {:.0} FPS | {} frames": "{} | {} | {}x{} | objetivo {} FPS | decodificados {:.0} FPS | {} fotogramas",
+  "{} | {} | {}x{} | target {} FPS | received {:.0} FPS | preview {:.0} FPS | {} Mbps | {} frames": "{} | {} | {}x{} | objetivo {} FPS | recibidos {:.0} FPS | vista previa {:.0} FPS | {} Mbps | {} fotogramas",
   "Fullscreen": "Pantalla completa",
   "Open video window": "Abrir ventana de vídeo",
   "Disconnect": "Desconectar",
@@ -98,5 +98,10 @@
   "Quit Camera Link": "Salir de Camera Link",
   "Keep running in the system tray when the window is closed": "Seguir ejecutándose en la bandeja del sistema al cerrar la ventana",
   "The stream, OBS feed and audio keep running in the background. Right-click the tray icon to open Camera Link again or quit it for real.": "La transmisión, la señal de OBS y el audio siguen en segundo plano. Haz clic derecho en el icono de la bandeja para volver a abrir Camera Link o salir de verdad.",
-  "System tray unavailable on this system: closing the window quits the app.": "Bandeja del sistema no disponible en este sistema: al cerrar la ventana, la aplicación se cierra."
+  "System tray unavailable on this system: closing the window quits the app.": "Bandeja del sistema no disponible en este sistema: al cerrar la ventana, la aplicación se cierra.",
+  "Stream quality": "Calidad de transmisión",
+  "Data saver": "Ahorro de datos",
+  "Balanced (recommended)": "Equilibrada (recomendada)",
+  "High": "Alta",
+  "Encoder bitrate sent to the phone for the current format. Balanced matches the recommended bitrate for the resolution and frame rate; High uses more USB bandwidth for a cleaner picture.": "Bitrate del codificador enviado al teléfono para el formato actual. Equilibrada usa el bitrate recomendado para la resolución y los fotogramas por segundo; Alta usa más ancho de banda USB para una imagen más limpia."
 }
