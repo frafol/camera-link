@@ -3,11 +3,10 @@ name = "link-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "USB transports (Android Open Accessory, ADB fallback) for Camera Link"
+description = "ADB transport for Camera Link"
 
 [dependencies]
 link-protocol = { path = "../link-protocol" }
-rusb = "0.9"
 ureq = { version = "2", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

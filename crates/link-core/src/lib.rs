@@ -1,12 +1,11 @@
-//! Transports between Camera Link desktop and the Camera Android app.
+//! Transport between Camera Link desktop and the Camera Android app.
 //!
-//! Primary: Android Open Accessory (AOA) over USB bulk endpoints. No USB
-//! debugging, no tethering, no network. Fallback: ADB reverse to the phone's
-//! loopback WebSocket server, for the rare device/driver combination where
-//! AOA cannot be claimed (notably Windows before the one-time WinUSB binding).
+//! ADB only: `adb forward` to the phone's loopback WebSocket server. This
+//! needs USB debugging enabled on the phone, but nothing extra to install on the
+//! computer (Android platform-tools are downloaded automatically when ADB is
+//! not installed).
 
 pub mod adb;
-pub mod aoa;
 pub mod update;
 
 /// Path of the diagnostic log, in the system temporary directory.
@@ -41,15 +40,13 @@ use std::sync::mpsc::{Receiver, Sender};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
-    Aoa,
     Adb,
 }
 
 impl TransportKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Aoa => "USB (Camera Link)",
-            Self::Adb => "USB (ADB fallback)",
+            Self::Adb => "USB (ADB)",
         }
     }
 }

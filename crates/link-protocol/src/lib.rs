@@ -1,15 +1,20 @@
 //! Wire protocol shared by the Camera Android app and Camera Link desktop.
 //!
-//! Every message on the USB bulk stream (AOA) is length-prefixed:
-//! `[len u32 BE][packet]`. Packet payloads are identical to the ones the phone
-//! already sends over the USB WebSocket transport, so the encoder side is shared:
+//! The phone is reached over ADB (`adb forward` to its loopback WebSocket
+//! server); each WebSocket binary message carries one packet. On the local
+//! socket towards the OBS plugin the same packets are length-prefixed:
+//! `[len u32 BE][packet]`. Packet payloads:
 //!  - config: `[1][width u16 BE][height u16 BE][fps u8][SPS/PPS Annex B]`
 //!  - frame:  `[2 = key / 3 = delta][presentation time us i64 BE][Annex B access unit]`
+//!  - audio config: `[19][sample_rate u32 BE][channels u8]` (raw PCM, 48 kHz;
+//!    the phone decides mono/stereo)
+//!  - audio frame:  `[20][pts us i64 BE][PCM s16le interleaved]`
 //!
 //! Desktop-to-phone control packets use types >= 16:
 //!  - hello:          `[16][utf8 json]`
 //!  - request keyframe: `[17]`
 //!  - set bitrate:    `[18][bitrate bps u32 BE]`
+//!  - set audio enabled: `[21][0 | 1]`
 
 pub const PACKET_CONFIG: u8 = 1;
 pub const PACKET_KEY_FRAME: u8 = 2;
@@ -17,6 +22,9 @@ pub const PACKET_DELTA_FRAME: u8 = 3;
 pub const PACKET_HELLO: u8 = 16;
 pub const PACKET_REQUEST_KEYFRAME: u8 = 17;
 pub const PACKET_SET_BITRATE: u8 = 18;
+pub const PACKET_AUDIO_CONFIG: u8 = 19;
+pub const PACKET_AUDIO_FRAME: u8 = 20;
+pub const PACKET_SET_AUDIO_ENABLED: u8 = 21;
 
 /// Largest accepted packet. A 4K60 keyframe at 50 Mbps is well under this.
 pub const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
@@ -37,6 +45,16 @@ pub enum Packet {
     Hello(String),
     RequestKeyframe,
     SetBitrate(u32),
+    AudioConfig {
+        sample_rate: u32,
+        channels: u8,
+    },
+    AudioFrame {
+        pts_us: i64,
+        /// Interleaved signed 16-bit little-endian PCM samples.
+        pcm_s16le: Vec<u8>,
+    },
+    SetAudioEnabled(bool),
     Unknown(u8, Vec<u8>),
 }
 
@@ -99,6 +117,26 @@ pub fn encode_packet(packet: &Packet) -> Vec<u8> {
             out.extend_from_slice(&bps.to_be_bytes());
             out
         }
+        Packet::AudioConfig {
+            sample_rate,
+            channels,
+        } => {
+            let mut out = Vec::with_capacity(6);
+            out.push(PACKET_AUDIO_CONFIG);
+            out.extend_from_slice(&sample_rate.to_be_bytes());
+            out.push(*channels);
+            out
+        }
+        Packet::AudioFrame { pts_us, pcm_s16le } => {
+            let mut out = Vec::with_capacity(9 + pcm_s16le.len());
+            out.push(PACKET_AUDIO_FRAME);
+            out.extend_from_slice(&pts_us.to_be_bytes());
+            out.extend_from_slice(pcm_s16le);
+            out
+        }
+        Packet::SetAudioEnabled(enabled) => {
+            vec![PACKET_SET_AUDIO_ENABLED, u8::from(*enabled)]
+        }
         Packet::Unknown(kind, data) => {
             let mut out = Vec::with_capacity(1 + data.len());
             out.push(*kind);
@@ -153,6 +191,32 @@ pub fn decode_packet(payload: &[u8]) -> Result<Packet, ProtocolError> {
             }
             Packet::SetBitrate(u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]))
         }
+        PACKET_AUDIO_CONFIG => {
+            if rest.len() < 5 {
+                return Err(ProtocolError::Truncated);
+            }
+            Packet::AudioConfig {
+                sample_rate: u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]),
+                channels: rest[4],
+            }
+        }
+        PACKET_AUDIO_FRAME => {
+            if rest.len() < 8 {
+                return Err(ProtocolError::Truncated);
+            }
+            let mut pts = [0u8; 8];
+            pts.copy_from_slice(&rest[..8]);
+            Packet::AudioFrame {
+                pts_us: i64::from_be_bytes(pts),
+                pcm_s16le: rest[8..].to_vec(),
+            }
+        }
+        PACKET_SET_AUDIO_ENABLED => {
+            let Some(&value) = rest.first() else {
+                return Err(ProtocolError::Truncated);
+            };
+            Packet::SetAudioEnabled(value != 0)
+        }
         other => Packet::Unknown(other, rest.to_vec()),
     })
 }
@@ -166,11 +230,19 @@ pub fn starts_message(bytes: &[u8]) -> bool {
     };
     let len = u32::from_be_bytes([a, b, c, d]) as usize;
     (1..=MAX_PACKET_BYTES).contains(&len)
-        && matches!(kind, PACKET_CONFIG | PACKET_KEY_FRAME | PACKET_DELTA_FRAME)
+        && matches!(
+            kind,
+            PACKET_CONFIG
+                | PACKET_KEY_FRAME
+                | PACKET_DELTA_FRAME
+                | PACKET_AUDIO_CONFIG
+                | PACKET_AUDIO_FRAME
+        )
 }
 
-/// Incremental decoder for the length-prefixed bulk stream. USB bulk reads do
-/// not respect message boundaries, so bytes are fed in as they arrive.
+/// Incremental decoder for the length-prefixed local stream towards the OBS
+/// plugin. TCP reads do not respect message boundaries, so bytes are fed in
+/// as they arrive.
 #[derive(Default)]
 pub struct MessageDecoder {
     buffer: Vec<u8>,
@@ -247,6 +319,38 @@ mod tests {
     }
 
     #[test]
+    fn audio_packets_have_exact_wire_format() {
+        // Shared with the phone: ids and field layout must not drift.
+        let config = Packet::AudioConfig {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        assert_eq!(encode_packet(&config), vec![19, 0x00, 0x00, 0xBB, 0x80, 2]);
+        assert_eq!(decode_packet(&encode_packet(&config)).unwrap(), config);
+
+        let frame = Packet::AudioFrame {
+            pts_us: 1_000_000,
+            pcm_s16le: vec![0x01, 0x00, 0xFF, 0x7F],
+        };
+        assert_eq!(
+            encode_packet(&frame),
+            vec![20, 0, 0, 0, 0, 0, 0x0F, 0x42, 0x40, 0x01, 0x00, 0xFF, 0x7F]
+        );
+        assert_eq!(decode_packet(&encode_packet(&frame)).unwrap(), frame);
+
+        assert_eq!(encode_packet(&Packet::SetAudioEnabled(true)), vec![21, 1]);
+        assert_eq!(encode_packet(&Packet::SetAudioEnabled(false)), vec![21, 0]);
+        assert_eq!(
+            decode_packet(&[21, 1]).unwrap(),
+            Packet::SetAudioEnabled(true)
+        );
+        assert_eq!(
+            decode_packet(&[21, 0]).unwrap(),
+            Packet::SetAudioEnabled(false)
+        );
+    }
+
+    #[test]
     fn decoder_handles_split_and_batched_messages() {
         let a = encode_message(&Packet::RequestKeyframe);
         let b = encode_message(&Packet::SetBitrate(36_000_000));
@@ -311,6 +415,18 @@ mod tests {
         );
         assert_eq!(
             decode_packet(&[PACKET_SET_BITRATE, 0]),
+            Err(ProtocolError::Truncated)
+        );
+        assert_eq!(
+            decode_packet(&[PACKET_AUDIO_CONFIG, 0, 0]),
+            Err(ProtocolError::Truncated)
+        );
+        assert_eq!(
+            decode_packet(&[PACKET_AUDIO_FRAME, 0, 0]),
+            Err(ProtocolError::Truncated)
+        );
+        assert_eq!(
+            decode_packet(&[PACKET_SET_AUDIO_ENABLED]),
             Err(ProtocolError::Truncated)
         );
     }

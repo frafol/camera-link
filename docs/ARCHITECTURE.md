@@ -2,77 +2,88 @@
 
 ## Goal
 
-Plug-and-play USB live view from the Camera Android app to a computer and to
-OBS, without USB debugging (the current ADB transport) and without USB
-tethering (which can steal the computer's internet connection).
+USB live view (video + phone microphone audio) from the Camera Android app to
+a computer and to OBS, without USB tethering (which can steal the computer's
+internet connection) and without anything extra to install on the computer.
 
 ## Transport choice
 
 | Option | Verdict |
 | --- | --- |
-| **Android Open Accessory (AOA)** | Chosen. No debugging, no network, dedicated bulk channel. Windows needs a one-time WinUSB binding for the accessory interface. The app's driver button downloads Zadig 2.9 from the official libwdi release, verifies it against a SHA-256 pinned in the source (GitHub publishes no digest for that asset), and opens it elevated; the user selects the phone/accessory and WinUSB in Zadig. This is not yet a fully automated one-click install; macOS/Linux need no driver (Linux: udev rule). |
-| ADB forward | Fallback only. Reliable, but requires developer options + USB debugging. |
+| **ADB forward** | Chosen (only transport). Reliable on every desktop OS, nothing extra to install on the computer: the app downloads Google's Android platform-tools automatically when ADB is missing. Cost: the phone needs developer options + USB debugging enabled and the debugging prompt accepted. |
 | USB tethering + WebRTC | Rejected: changes the computer's routing. |
 | Native UVC webcam mode | Not available to third-party apps; OEM/system only. |
-| WebUSB | Same Windows driver problem as AOA, plus a browser in the loop. |
 
 ## Data flow
 
 ```
 Camera app (Android)                Camera Link (desktop)              OBS
-┌───────────────────┐  AOA bulk    ┌──────────────────────┐  local   ┌────────────┐
+┌───────────────────┐  adb forward ┌──────────────────────┐  local   ┌────────────┐
 │ GL pipeline →     │ ───────────► │ decode → preview     │  socket  │ Camera     │
-│ MediaCodec H.264  │  packets     │ republish packets ───┼─────────►│ Link source│
+│ MediaCodec H.264  │  WebSocket   │ PCM → speakers (cpal)│ ───────► │ Link source│
+│ mic → PCM 48 kHz  │  /companion  │ republish packets ───┼─────────►│ video+audio│
 └───────────────────┘              └──────────────────────┘          └────────────┘
-        ▲ ADB fallback: adb forward → phone loopback WebSocket /companion (forward removed at session end)
 ```
 
-Packets are identical to the phone's existing USB WebSocket payloads
-(config / key / delta, Annex B), length-prefixed on the bulk stream, plus
-desktop→phone control packets (hello, request keyframe, set bitrate).
-See `crates/link-protocol`.
+Packets (see `crates/link-protocol`):
 
-The desktop app owns USB so the app and OBS never contend for the accessory
-interface; the OBS plugin is a thin receiver/decoder.
+- Video config `[1]`, key/delta frames `[2]`/`[3]` (Annex B H.264).
+- Audio config `[19][sample_rate u32 BE][channels u8]` and audio frames
+  `[20][pts us i64 BE][PCM s16le interleaved]`: raw PCM at 48 kHz, the phone
+  decides mono/stereo.
+- Desktop→phone control: hello `[16]`, request keyframe `[17]`, set bitrate
+  `[18]`, set audio enabled `[21][0|1]`.
+
+Audio is **on by default** in the desktop app. The UI toggle sends
+`SetAudioEnabled` on connect and on every change; turning it off stops the
+phone from sending audio, which also silences the OBS source. Local playback
+uses cpal on the default output device, resampling/channel-mapping as needed;
+a missing audio device degrades to video-only with a notice, never a crash.
+
+The desktop app owns the ADB connection so the app and OBS never contend for
+the phone; the OBS plugin is a thin receiver/decoder that outputs video via
+`obs_source_output_video` and audio via `obs_source_output_audio`
+(`OBS_SOURCE_AUDIO`, interleaved s16; libobs resamples/remixes).
 
 ## Phone side (Camera repo)
 
-- `LiveConnectionMode.USB_AOA` next to Wi-Fi and USB (ADB).
-- Accessory filter (`res/xml/accessory_filter.xml`) matching manufacturer
-  `frafol` / model `Camera Link`, so Android offers to open Camera when the
-  desktop switches the phone into accessory mode.
-- Same MediaCodec encoder; packets written to the accessory stream instead
-  of the WebSocket.
-- Animated tutorial when USB is selected: install Camera Link → connect
-  cable → allow accessory → watch/OBS.
+- `LiveConnectionMode.USB_ADB` next to Wi-Fi: loopback WebSocket companion
+  server reachable through `adb forward`.
+- Same MediaCodec encoder; microphone PCM packets on the same socket,
+  honoring `SetAudioEnabled`.
+- Animated tutorial when USB is selected: enable USB debugging → connect
+  cable → accept prompt → watch/OBS.
 
 ## Phases
 
-1. **Protocol + transports + desktop preview** (this repo, compiling,
-   unit-tested) and phone AOA transport + tutorial.
+1. **Protocol + ADB transport + desktop preview** (this repo, compiling,
+   unit-tested) and phone companion server + tutorial.
 2. **Installers + updates**: cargo-packager (NSIS/MSI, dmg/pkg, AppImage/deb),
-   Windows WinUSB helper, Linux udev rule, GitHub Releases update check,
-   code signing/notarization notes.
+   GitHub Releases update check with SHA-256 verification, code
+   signing/notarization notes.
 3. **OBS plugin**: libobs registration built in CI per platform, source
-   properties (companion address), frame output in I420.
+   properties (companion address), frame output in I420, audio output.
 4. **Hardware matrix**: Edge 60 Pro + a Pixel + a Samsung on
    Windows/macOS/Linux; latency and 4K60 throughput measurements.
 
 ## Known limits
 
-- Windows first connection needs the one-time WinUSB binding (admin prompt + Zadig step above). Replacing the whole composite phone driver can break MTP file transfer; bind only the accessory interface when possible and restore via Device Manager if needed.
-- AOA bulk throughput depends on the phone's USB speed (USB 2.0 phones cap
-  around 30–40 MB/s, enough for the current bitrate ladder).
-- Video only for now, like the existing USB mode; audio stays Wi-Fi/WebRTC.
-
+- USB debugging must stay enabled on the phone; some managed/work-profile
+  devices block it.
+- Throughput depends on the phone's USB speed (USB 2.0 phones cap around
+  30–40 MB/s, enough for the current bitrate ladder). Raw PCM audio adds
+  ~1.5 Mbps stereo.
+- Local audio playback uses the default output device only; no device
+  picker or volume control in the app yet (OBS has its own mixer).
 
 ## Reliability and UI notes
 
-- USB enumeration and transport startup run on worker threads. The egui thread
-  only polls their result channels, so device probing and AOA re-enumeration do
-  not block navigation or repaint.
-- Dropping a transport session closes its control channel; the AOA and ADB
-  workers exit instead of polling forever after a disconnect.
+- ADB startup and transport run on worker threads. The egui thread only
+  polls their result channels, so connection setup does not block navigation
+  or repaint.
+- Dropping a transport session closes its control channel; the ADB worker
+  exits and removes the `adb forward` instead of polling forever after a
+  disconnect.
 - The ADB WebSocket reader validates server frame shape and size, handles
   continuation frames and ping/close control frames, and rejects malformed
   protocol messages before decoding H.264 packets.
