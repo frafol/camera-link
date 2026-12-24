@@ -48,10 +48,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 
   <link id="font-text-css" rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400..600&family=Plus+Jakarta+Sans:wght@400..800&display=swap" media="print" onload="this.media='all'" />
-  <link id="font-icon-css" rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,500,0..1,0&icon_names=android,arrow_back,article,auto_awesome,biotech,bolt,build,cable,check,check_circle,close,cloud_off,dark_mode,description,desktop_windows,download,extension,favorite,folder_zip,history,info,keyboard_arrow_down,laptop,laptop_mac,laptop_windows,light_mode,link,lock_open,notes,open_in_new,palette,photo_camera,qr_code_2,science,search,shield,smartphone,star,support_agent,swap_horiz,sync,terminal,translate,tune,update,usb,verified_user,videocam,warning,wifi_off&display=block" media="print" />
+  <link id="font-icon-css" rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,500,0..1,0&icon_names=android,arrow_back,article,auto_awesome,bolt,build,cable,check,check_circle,close,cloud_off,dark_mode,description,desktop_windows,download,extension,favorite,folder_zip,history,info,keyboard_arrow_down,laptop,laptop_mac,laptop_windows,light_mode,link,lock_open,notes,open_in_new,palette,photo_camera,qr_code_2,search,shield,smartphone,star,support_agent,swap_horiz,sync,terminal,translate,tune,update,usb,verified_user,videocam,warning,wifi_off&display=block" media="print" />
   <noscript>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400..600&family=Plus+Jakarta+Sans:wght@400..800&display=swap" />
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,500,0..1,0&icon_names=android,arrow_back,article,auto_awesome,biotech,bolt,build,cable,check,check_circle,close,cloud_off,dark_mode,description,desktop_windows,download,extension,favorite,folder_zip,history,info,keyboard_arrow_down,laptop,laptop_mac,laptop_windows,light_mode,link,lock_open,notes,open_in_new,palette,photo_camera,qr_code_2,science,search,shield,smartphone,star,support_agent,swap_horiz,sync,terminal,translate,tune,update,usb,verified_user,videocam,warning,wifi_off&display=block" />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,500,0..1,0&icon_names=android,arrow_back,article,auto_awesome,bolt,build,cable,check,check_circle,close,cloud_off,dark_mode,description,desktop_windows,download,extension,favorite,folder_zip,history,info,keyboard_arrow_down,laptop,laptop_mac,laptop_windows,light_mode,link,lock_open,notes,open_in_new,palette,photo_camera,qr_code_2,search,shield,smartphone,star,support_agent,swap_horiz,sync,terminal,translate,tune,update,usb,verified_user,videocam,warning,wifi_off&display=block" />
   </noscript>
   <script>
     (function () {
@@ -550,7 +550,7 @@
     /* ---- Smooth anchors + active navigation pill ---- */
     html { scroll-behavior: smooth; }
     @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
-    #hero-section, #device-section, #prerelease-section, #readme-section { scroll-margin-top: 92px; }
+    #hero-section, #device-section, #readme-section { scroll-margin-top: 92px; }
     .nav-pill {
       color: var(--md-sys-color-on-surface-variant);
       transition: background-color 0.25s ease, color 0.25s ease;
@@ -743,7 +743,7 @@
 
     
     /* ---- Overrides & Companion Link Styles ---- */
-    #hero-section, #platform-section, #prerelease-section, #readme-section { scroll-margin-top: 92px; }
+    #hero-section, #platform-section, #readme-section { scroll-margin-top: 92px; }
     .nav-pill { white-space: nowrap; }
     .nav-divider {
       width: 1px;
@@ -1015,9 +1015,14 @@
     }
     .plat-arch-row { display: flex; flex-wrap: wrap; gap: 0.4rem; padding-top: 0.25rem; }
     .plat-chip {
+      display: inline-flex; align-items: center; gap: 0.35rem;
       padding: 0.36rem 0.8rem; border-radius: 9999px; font-size: 0.76rem; font-weight: 700; cursor: pointer;
       border: 1px solid var(--md-sys-color-outline-variant); background: transparent;
       color: var(--md-sys-color-on-surface-variant); transition: background-color 0.2s ease, color 0.2s ease;
+    }
+    .plat-arch-hint {
+      font-size: 0.72rem; line-height: 1.45;
+      color: var(--md-sys-color-on-surface-variant); opacity: 0.82;
     }
     .plat-chip[aria-pressed="true"] {
       background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container); border-color: transparent;
@@ -1093,6 +1098,7 @@
     .readme-companion-source:hover {
       color: var(--md-sys-color-primary); opacity: 1; text-decoration: underline;
     }
+    .asset-library-card { opacity: 0.88; }
     .asset-checksum-card { opacity: 0.82; }
   </style>
 
@@ -1133,7 +1139,6 @@
         <div class="hidden lg:flex items-center gap-1 p-1 rounded-full" style="background-color: var(--md-sys-color-surface-container-low);">
           <a href="#hero-section" class="nav-pill is-active px-4 py-1.5 rounded-full text-sm font-semibold" aria-current="true" data-i18n="navStable">Stable</a>
           <a href="#platform-section" class="nav-pill px-4 py-1.5 rounded-full text-sm font-semibold" data-i18n="navPlatforms">Platforms</a>
-          <a href="#prerelease-section" class="nav-pill px-4 py-1.5 rounded-full text-sm font-semibold" data-i18n="navPreRelease">Pre-Releases</a>
           <a href="#readme-section" class="nav-pill px-4 py-1.5 rounded-full text-sm font-semibold" data-i18n="navAbout">About</a>
           <span class="nav-divider" aria-hidden="true"></span>
           <a href="https://frafol.github.io/camera/" class="nav-companion-pill m3-ripple" title="Open Camera (Android)">
@@ -1463,9 +1468,10 @@
               <div class="plat-panel">
                 <div id="plat-os-list" class="plat-os-grid" role="group"></div>
                 <div id="plat-arch-chips" class="plat-arch-row" role="group"></div>
+                <p id="plat-arch-hint" class="plat-arch-hint hidden" aria-live="polite"></p>
                 <div class="plat-info">
                   <span class="material-symbols-rounded text-[19px]">usb</span>
-                  <span data-i18n="platUsbNote">Connect your phone by USB — no Wi-Fi or USB debugging needed. Available for Windows, macOS and Linux.</span>
+                  <span data-i18n="platUsbNote">Connect your phone by USB with USB debugging enabled — no Wi-Fi needed. Available for Windows, macOS and Linux.</span>
                 </div>
               </div>
               <div id="plat-result" class="plat-result" aria-live="polite"></div>
@@ -1473,60 +1479,6 @@
           </div>
         </section>
 
-        <!-- ====================================================================
-             DEDICATED PRE-RELEASE BUILDS SECTION
-             ==================================================================== -->
-        <section id="prerelease-section" class="mt-12 reveal-item">
-          <div class="rounded-m3-xl p-6 sm:p-8 lg:p-10 border relative overflow-hidden"
-               style="background-color: color-mix(in srgb, var(--md-sys-color-tertiary-container) 42%, var(--md-sys-color-surface-container));
-                      border-color: color-mix(in srgb, var(--md-sys-color-tertiary) 35%, transparent);">
-
-            <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 mb-6 border-b"
-                 style="border-color: color-mix(in srgb, var(--md-sys-color-tertiary) 25%, transparent);">
-              <div class="flex items-start sm:items-center gap-4">
-                <div class="w-12 h-12 sm:w-14 sm:h-14 m3-squircle shrink-0 flex items-center justify-center shadow-sm"
-                     style="background-color: var(--md-sys-color-tertiary); color: var(--md-sys-color-on-tertiary);">
-                  <span class="material-symbols-rounded filled text-[28px]">science</span>
-                </div>
-                <div>
-                  <div class="flex flex-wrap items-center gap-2 mb-1">
-                    <h2 class="text-2xl sm:text-3xl font-extrabold tracking-tight"
-                        style="color: var(--md-sys-color-on-surface);" data-i18n="preReleaseSectionTitle">
-                      Pre-Release Builds
-                    </h2>
-                    <span class="px-3 py-0.5 rounded-full text-xs font-extrabold uppercase tracking-wider"
-                          style="background-color: var(--md-sys-color-tertiary); color: var(--md-sys-color-on-tertiary);"
-                          data-i18n="experimentalBadge">
-                      Pre-release
-                    </span>
-                  </div>
-                  <p class="text-sm sm:text-base" style="color: var(--md-sys-color-on-surface-variant);" data-i18n="preReleaseSectionDesc">
-                    Early builds published on GitHub Releases before reaching the stable channel.
-                  </p>
-                </div>
-              </div>
-
-              <div class="self-start md:self-center shrink-0">
-                <span id="prerelease-total-badge" class="inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-bold"
-                      style="background-color: var(--md-sys-color-surface-container-highest); color: var(--md-sys-color-on-surface);">
-                  <span class="material-symbols-rounded text-[17px]" style="color: var(--md-sys-color-tertiary);">biotech</span>
-                  <span id="prerelease-count-text" data-i18n="loadingReleases">Loading releases...</span>
-                </span>
-              </div>
-            </div>
-
-            <div id="prerelease-list-container" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
-            <div id="prerelease-pagination" class="hidden mt-5 flex-col items-center gap-2 sm:flex-row sm:justify-between">
-              <span id="prerelease-page-status" class="text-xs opacity-70" aria-live="polite"></span>
-              <button id="prerelease-more-btn" type="button" aria-controls="prerelease-list-container"
-                      class="m3-ripple inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-bold shadow-sm transition-transform hover:scale-[1.03]"
-                      style="background-color: var(--md-sys-color-tertiary); color: var(--md-sys-color-on-tertiary);">
-                <span class="material-symbols-rounded text-[18px]">keyboard_arrow_down</span>
-                <span id="prerelease-more-label"></span>
-              </button>
-            </div>
-          </div>
-        </section>
 
         <!-- ====================================================================
              DYNAMIC GITHUB README SECTION (All real sections from repo README)
@@ -1725,7 +1677,6 @@
       const BASE_ENGLISH = {
         navStable: "Stable",
         navPlatforms: "Platforms",
-        navPreRelease: "Pre-Releases",
         navAbout: "About",
         navCamera: "Camera",
         dynamicColorTitle: "Dynamic Palette",
@@ -1746,7 +1697,7 @@
         platEyebrow: "Find your download",
         platTitle: "Which file is right for your computer?",
         platDesc: "Pick your operating system to filter the files published in the latest stable release on GitHub.",
-        platUsbNote: "Connect your phone by USB — no Wi-Fi or USB debugging needed. Available for Windows, macOS and Linux.",
+        platUsbNote: "Connect your phone by USB with USB debugging enabled — no Wi-Fi needed. Available for Windows, macOS and Linux.",
         platAllFiles: "All files",
         platAllFilesSub: "Show every attached release asset",
         platWinSub: "EXE, MSI & Windows archives",
@@ -1756,7 +1707,7 @@
         platDetected: "Detected",
         platYourOs: "Your OS",
         platLoading: "Loading latest release assets from GitHub...",
-        platNoRelease: "No stable release published yet. Check pre-releases or open GitHub Releases.",
+        platNoRelease: "No stable release published yet. Open GitHub Releases to check for updates.",
         platNoMatchTitle: "No file matched this filter",
         platNoMatchText: "Try switching to All architectures or All files to inspect every asset in this release.",
         platShowAllBtn: "Show all files",
@@ -1765,10 +1716,7 @@
         platCompanionBtn: "Open Camera",
         cameraSourceLabel: "Camera source on GitHub",
         readmeCompanionTitle: "Camera (Android App)",
-        readmeCompanionDesc: "The main Android camera app that pairs with Camera Link over USB—no Wi-Fi or USB debugging needed.",
-        preReleaseSectionTitle: "Pre-Release Builds",
-        experimentalBadge: "Pre-release",
-        preReleaseSectionDesc: "Early builds published on GitHub Releases before reaching the stable channel.",
+        readmeCompanionDesc: "The main Android camera app that pairs with Camera Link over USB (USB debugging required, no Wi-Fi needed).",
         readmeEyebrow: "From Repository README",
         readmeHeading: "About Camera Link",
         readmeSubheading: "Information parsed directly from github.com/frafol/camera-link README.md",
@@ -1790,13 +1738,6 @@
         selectLanguageTitle: "Choose Language",
         instantOrAutoNote: "Instant built-in languages + automatic translation for any world language",
         noOlderStable: "No previous stable versions found on GitHub.",
-        noPreReleases: "No pre-release builds currently published on GitHub.",
-        buildsAvailable: "builds available",
-        showMorePreReleases: "Show older builds",
-        loadingMorePreReleases: "Loading older builds...",
-        loadMorePreReleasesFailed: "Couldn't load older builds. Try again.",
-        showingPreReleases: "Showing {shown} of {total} loaded builds",
-        latestBadge: "LATEST",
         chooseFileBtn: "Files",
         apiErrorTitle: "Unable to load live data from GitHub API",
         apiErrorDesc: "GitHub API rate limit reached or network unavailable. Retry or open GitHub directly.",
@@ -1805,6 +1746,10 @@
         noAssetsAttached: "No downloadable files attached to this release. Open on GitHub to inspect source archives.",
         noReleaseNotes: "No release notes provided on GitHub.",
         noStableAvailable: "No stable release yet",
+        libraryLabel: "Library / Plugin",
+        obsPluginLabel: "OBS Plugin",
+        platArchDetectedNote: "Detected CPU architecture: {arch}.",
+        platArchUnknownNote: "Your browser doesn't reveal CPU architecture (e.g. x64 vs ARM64) — choose manually if needed.",
         checksumLabel: "Checksum / Signature"
       };
 
@@ -1813,7 +1758,6 @@
         it: {
           navStable: "Stabile",
           navPlatforms: "Piattaforme",
-          navPreRelease: "Pre-Release",
           navAbout: "Informazioni",
           navCamera: "Camera",
           dynamicColorTitle: "Tavolozza Dinamica",
@@ -1834,7 +1778,7 @@
           platEyebrow: "Trova il tuo download",
           platTitle: "Quale file serve al tuo computer?",
           platDesc: "Scegli il sistema operativo per filtrare i file pubblicati nell'ultima release stabile su GitHub.",
-          platUsbNote: "Collega il telefono via USB: non servono Wi-Fi né debug USB. Disponibile per Windows, macOS e Linux.",
+          platUsbNote: "Collega il telefono via USB con il debug USB attivo (non serve il Wi-Fi). Disponibile per Windows, macOS e Linux.",
           platAllFiles: "Tutti i file",
           platAllFilesSub: "Mostra tutti gli allegati della release",
           platWinSub: "EXE, MSI e archivi Windows",
@@ -1844,7 +1788,7 @@
           platDetected: "Rilevato",
           platYourOs: "Il tuo OS",
           platLoading: "Caricamento file dell'ultima release da GitHub...",
-          platNoRelease: "Nessuna release stabile pubblicata. Controlla le pre-release o apri GitHub Releases.",
+          platNoRelease: "Nessuna release stabile pubblicata. Apri GitHub Releases per controllare eventuali aggiornamenti.",
           platNoMatchTitle: "Nessun file trovato per questo filtro",
           platNoMatchText: "Prova a selezionare Tutte le architetture o Tutti i file per vedere tutti gli allegati.",
           platShowAllBtn: "Mostra tutti i file",
@@ -1853,10 +1797,7 @@
           platCompanionBtn: "Apri Camera",
           cameraSourceLabel: "Sorgente Camera su GitHub",
           readmeCompanionTitle: "Camera (App Android)",
-          readmeCompanionDesc: "L'app fotocamera principale per Android che si collega a Camera Link via USB, senza Wi-Fi né debug USB.",
-          preReleaseSectionTitle: "Build Pre-Release",
-          experimentalBadge: "Pre-release",
-          preReleaseSectionDesc: "Build preliminari pubblicate su GitHub Releases prima di arrivare nel canale stabile.",
+          readmeCompanionDesc: "L'app fotocamera principale per Android che si collega a Camera Link via USB (richiede il debug USB, senza Wi-Fi).",
           readmeEyebrow: "Dal README del Repository",
           readmeHeading: "Scopri Camera Link",
           readmeSubheading: "Informazioni lette direttamente dal README.md di github.com/frafol/camera-link",
@@ -1878,13 +1819,6 @@
           selectLanguageTitle: "Scegli Lingua",
           instantOrAutoNote: "Lingue integrate istantanee + traduzione automatica per tutte le lingue del mondo",
           noOlderStable: "Nessuna versione stabile precedente trovata su GitHub.",
-          noPreReleases: "Nessuna build pre-release pubblicata al momento su GitHub.",
-          buildsAvailable: "build disponibili",
-          showMorePreReleases: "Mostra build precedenti",
-          loadingMorePreReleases: "Caricamento delle build precedenti...",
-          loadMorePreReleasesFailed: "Impossibile caricare le build precedenti. Riprova.",
-          showingPreReleases: "Visualizzate {shown} di {total} build caricate",
-          latestBadge: "ULTIMA",
           chooseFileBtn: "File",
           apiErrorTitle: "Impossibile caricare i dati live dalle API di GitHub",
           apiErrorDesc: "Limite richieste GitHub raggiunto o rete non disponibile. Riprova o apri GitHub.",
@@ -1893,12 +1827,15 @@
           noAssetsAttached: "Nessun file scaricabile allegato a questa release. Apri su GitHub per vedere gli archivi.",
           noReleaseNotes: "Nessuna nota di rilascio fornita su GitHub.",
           noStableAvailable: "Nessuna release stabile",
+          libraryLabel: "Libreria / Plugin",
+          obsPluginLabel: "Plugin OBS",
+          platArchDetectedNote: "Architettura CPU rilevata: {arch}.",
+          platArchUnknownNote: "Il browser non comunica l'architettura CPU (es. x64 o ARM64): selezionala manualmente se necessario.",
           checksumLabel: "Checksum / Firma"
         },
         es: {
           navStable: "Estable",
           navPlatforms: "Plataformas",
-          navPreRelease: "Pre-Lanzamientos",
           navAbout: "Acerca de",
           navCamera: "Camera",
           dynamicColorTitle: "Paleta Dinámica",
@@ -1919,7 +1856,7 @@
           platEyebrow: "Encuentra tu descarga",
           platTitle: "¿Qué archivo necesitas para tu equipo?",
           platDesc: "Elige tu sistema operativo para filtrar los archivos publicados en la última versión estable en GitHub.",
-          platUsbNote: "Conecta el teléfono por USB: no necesitas Wi-Fi ni depuración USB. Disponible para Windows, macOS y Linux.",
+          platUsbNote: "Conecta el teléfono por USB con la depuración USB activada (no necesitas Wi-Fi). Disponible para Windows, macOS y Linux.",
           platAllFiles: "Todos los archivos",
           platAllFilesSub: "Mostrar todos los archivos adjuntos",
           platWinSub: "EXE, MSI y archivos de Windows",
@@ -1929,7 +1866,7 @@
           platDetected: "Detectado",
           platYourOs: "Tu SO",
           platLoading: "Cargando archivos de la última versión...",
-          platNoRelease: "Aún no hay versión estable. Revisa las pre-release o abre GitHub Releases.",
+          platNoRelease: "Aún no hay versión estable. Abre GitHub Releases para comprobar actualizaciones.",
           platNoMatchTitle: "Ningún archivo coincide con el filtro",
           platNoMatchText: "Cambia a Todas las arquitecturas o Todos los archivos para ver todos los adjuntos.",
           platShowAllBtn: "Ver todos los archivos",
@@ -1938,10 +1875,7 @@
           platCompanionBtn: "Abrir Camera",
           cameraSourceLabel: "Código de Camera en GitHub",
           readmeCompanionTitle: "Camera (App Android)",
-          readmeCompanionDesc: "La app principal de cámara para Android que funciona junto a Camera Link por USB, sin Wi-Fi ni depuración USB.",
-          preReleaseSectionTitle: "Compilaciones Pre-Release",
-          experimentalBadge: "Pre-release",
-          preReleaseSectionDesc: "Compilaciones preliminares publicadas en GitHub Releases antes del canal estable.",
+          readmeCompanionDesc: "La app principal de cámara para Android que funciona junto a Camera Link por USB (requiere depuración USB, sin Wi-Fi).",
           readmeEyebrow: "Del README del Repositorio",
           readmeHeading: "Acerca de Camera Link",
           readmeSubheading: "Información obtenida directamente del README.md de github.com/frafol/camera-link",
@@ -1963,13 +1897,6 @@
           selectLanguageTitle: "Seleccionar Idioma",
           instantOrAutoNote: "Idiomas integrados instantáneos + traducción automática para todos los idiomas",
           noOlderStable: "No se encontraron versiones estables anteriores en GitHub.",
-          noPreReleases: "No hay compilaciones pre-release publicadas actualmente.",
-          buildsAvailable: "compilaciones disponibles",
-          showMorePreReleases: "Ver versiones anteriores",
-          loadingMorePreReleases: "Cargando versiones anteriores...",
-          loadMorePreReleasesFailed: "No se pudieron cargar versiones anteriores. Inténtalo de nuevo.",
-          showingPreReleases: "Mostrando {shown} de {total} compilaciones cargadas",
-          latestBadge: "ÚLTIMA",
           chooseFileBtn: "Archivos",
           apiErrorTitle: "No se pudieron cargar los datos en vivo de GitHub",
           apiErrorDesc: "Límite de API de GitHub alcanzado o sin conexión. Reintenta o abre GitHub.",
@@ -1978,12 +1905,15 @@
           noAssetsAttached: "No hay archivos descargables adjuntos a esta versión.",
           noReleaseNotes: "No hay notas de versión en GitHub.",
           noStableAvailable: "Sin versión estable",
+          libraryLabel: "Librería / Plugin",
+          obsPluginLabel: "Plugin OBS",
+          platArchDetectedNote: "Arquitectura de CPU detectada: {arch}.",
+          platArchUnknownNote: "Tu navegador no indica la arquitectura de CPU (p. ej. x64 o ARM64): elígela manualmente si hace falta.",
           checksumLabel: "Checksum / Firma"
         },
         fr: {
           navStable: "Stable",
           navPlatforms: "Plateformes",
-          navPreRelease: "Pré-versions",
           navAbout: "À propos",
           navCamera: "Camera",
           dynamicColorTitle: "Palette Dynamique",
@@ -2004,7 +1934,7 @@
           platEyebrow: "Trouver votre téléchargement",
           platTitle: "Quel fichier correspond à votre ordinateur ?",
           platDesc: "Choisissez votre système pour filtrer les fichiers publiés dans la dernière version stable sur GitHub.",
-          platUsbNote: "Connectez le téléphone par USB : ni Wi-Fi ni débogage USB requis. Disponible pour Windows, macOS et Linux.",
+          platUsbNote: "Connectez le téléphone par USB avec le débogage USB activé (sans Wi-Fi). Disponible pour Windows, macOS et Linux.",
           platAllFiles: "Tous les fichiers",
           platAllFilesSub: "Afficher tous les fichiers de la release",
           platWinSub: "EXE, MSI et archives Windows",
@@ -2014,7 +1944,7 @@
           platDetected: "Détecté",
           platYourOs: "Votre OS",
           platLoading: "Chargement des fichiers depuis GitHub...",
-          platNoRelease: "Aucune version stable publiée. Consultez les pré-versions ou GitHub Releases.",
+          platNoRelease: "Aucune version stable publiée. Ouvrez GitHub Releases pour vérifier les mises à jour.",
           platNoMatchTitle: "Aucun fichier ne correspond à ce filtre",
           platNoMatchText: "Passez à Toutes architectures ou Tous les fichiers pour voir tous les fichiers.",
           platShowAllBtn: "Tout afficher",
@@ -2023,10 +1953,7 @@
           platCompanionBtn: "Ouvrir Camera",
           cameraSourceLabel: "Code source Camera sur GitHub",
           readmeCompanionTitle: "Camera (App Android)",
-          readmeCompanionDesc: "L'application appareil photo Android qui fonctionne avec Camera Link en USB, sans Wi-Fi ni débogage USB.",
-          preReleaseSectionTitle: "Versions Pré-Release",
-          experimentalBadge: "Pré-release",
-          preReleaseSectionDesc: "Versions préliminaires publiées sur GitHub Releases avant le canal stable.",
+          readmeCompanionDesc: "L'application appareil photo Android qui fonctionne avec Camera Link en USB (débogage USB requis, sans Wi-Fi).",
           readmeEyebrow: "Depuis le README GitHub",
           readmeHeading: "À propos de Camera Link",
           readmeSubheading: "Informations lues directement depuis le README.md de github.com/frafol/camera-link",
@@ -2048,13 +1975,6 @@
           selectLanguageTitle: "Choisir la Langue",
           instantOrAutoNote: "Langues intégrées instantanées + traduction automatique pour toutes les langues",
           noOlderStable: "Aucune version stable précédente trouvée sur GitHub.",
-          noPreReleases: "Aucune pré-version publiée actuellement sur GitHub.",
-          buildsAvailable: "versions disponibles",
-          showMorePreReleases: "Voir les versions précédentes",
-          loadingMorePreReleases: "Chargement des versions précédentes...",
-          loadMorePreReleasesFailed: "Impossible de charger les versions précédentes. Réessayez.",
-          showingPreReleases: "{shown} versions affichées sur {total} chargées",
-          latestBadge: "DERNIÈRE",
           chooseFileBtn: "Fichiers",
           apiErrorTitle: "Impossible de charger les données depuis l'API GitHub",
           apiErrorDesc: "Limite de requêtes GitHub atteinte ou réseau indisponible.",
@@ -2063,12 +1983,15 @@
           noAssetsAttached: "Aucun fichier téléchargeable joint à cette version.",
           noReleaseNotes: "Aucune note de version sur GitHub.",
           noStableAvailable: "Pas encore de stable",
+          libraryLabel: "Bibliothèque / Plugin",
+          obsPluginLabel: "Plugin OBS",
+          platArchDetectedNote: "Architecture CPU détectée : {arch}.",
+          platArchUnknownNote: "Votre navigateur ne révèle pas l'architecture CPU (ex. x64 ou ARM64) : choisissez-la manuellement si besoin.",
           checksumLabel: "Somme de contrôle"
         },
         de: {
           navStable: "Stabil",
           navPlatforms: "Plattformen",
-          navPreRelease: "Vorabversionen",
           navAbout: "Über",
           navCamera: "Camera",
           dynamicColorTitle: "Dynamische Palette",
@@ -2089,7 +2012,7 @@
           platEyebrow: "Download finden",
           platTitle: "Welche Datei passt zu deinem Computer?",
           platDesc: "Wähle dein Betriebssystem, um die Dateien des neuesten stabilen GitHub-Releases zu filtern.",
-          platUsbNote: "Verbinde das Smartphone per USB – ohne WLAN oder USB-Debugging. Für Windows, macOS und Linux.",
+          platUsbNote: "Verbinde das Smartphone per USB mit aktiviertem USB-Debugging (kein WLAN nötig). Für Windows, macOS und Linux.",
           platAllFiles: "Alle Dateien",
           platAllFilesSub: "Alle angehängten Dateien anzeigen",
           platWinSub: "EXE, MSI & Windows-Archive",
@@ -2099,7 +2022,7 @@
           platDetected: "Erkannt",
           platYourOs: "Dein OS",
           platLoading: "Lade Dateien des neuesten Releases...",
-          platNoRelease: "Noch kein stabiles Release veröffentlicht. Prüfe die Pre-Releases oder GitHub Releases.",
+          platNoRelease: "Noch kein stabiles Release veröffentlicht. Öffne GitHub Releases, um nach Updates zu suchen.",
           platNoMatchTitle: "Keine Datei entspricht diesem Filter",
           platNoMatchText: "Wähle Alle Architekturen oder Alle Dateien, um alle Downloads zu sehen.",
           platShowAllBtn: "Alle Dateien zeigen",
@@ -2108,10 +2031,7 @@
           platCompanionBtn: "Camera öffnen",
           cameraSourceLabel: "Camera-Quellcode auf GitHub",
           readmeCompanionTitle: "Camera (Android-App)",
-          readmeCompanionDesc: "Die Android-Kamera-App, die per USB mit Camera Link arbeitet – ohne WLAN oder USB-Debugging.",
-          preReleaseSectionTitle: "Pre-Release Builds",
-          experimentalBadge: "Pre-Release",
-          preReleaseSectionDesc: "Vorab-Builds auf GitHub Releases, bevor sie den stabilen Kanal erreichen.",
+          readmeCompanionDesc: "Die Android-Kamera-App, die per USB mit Camera Link arbeitet (USB-Debugging erforderlich, kein WLAN nötig).",
           readmeEyebrow: "Aus der README-Datei",
           readmeHeading: "Über Camera Link",
           readmeSubheading: "Direkt aus der README.md von github.com/frafol/camera-link geladen",
@@ -2133,13 +2053,6 @@
           selectLanguageTitle: "Sprache wählen",
           instantOrAutoNote: "Sofortige Sprachen + automatische Übersetzung für alle Weltsprachen",
           noOlderStable: "Keine älteren stabilen Versionen auf GitHub gefunden.",
-          noPreReleases: "Derzeit keine Pre-Release-Builds auf GitHub veröffentlicht.",
-          buildsAvailable: "Builds verfügbar",
-          showMorePreReleases: "Ältere Builds anzeigen",
-          loadingMorePreReleases: "Ältere Builds werden geladen...",
-          loadMorePreReleasesFailed: "Ältere Builds konnten nicht geladen werden. Bitte erneut versuchen.",
-          showingPreReleases: "{shown} von {total} geladenen Builds angezeigt",
-          latestBadge: "NEUESTE",
           chooseFileBtn: "Dateien",
           apiErrorTitle: "Live-Daten konnten nicht von der GitHub-API geladen werden",
           apiErrorDesc: "GitHub-API-Ratenlimit erreicht oder Netzwerk nicht verfügbar.",
@@ -2148,6 +2061,10 @@
           noAssetsAttached: "Keine Dateien an dieses Release angehängt.",
           noReleaseNotes: "Keine Release Notes auf GitHub vorhanden.",
           noStableAvailable: "Noch kein Stable",
+          libraryLabel: "Bibliothek / Plugin",
+          obsPluginLabel: "OBS-Plugin",
+          platArchDetectedNote: "Erkannte CPU-Architektur: {arch}.",
+          platArchUnknownNote: "Dein Browser meldet keine CPU-Architektur (z. B. x64 oder ARM64) – wähle sie bei Bedarf manuell.",
           checksumLabel: "Prüfsumme / Signatur"
         }
       };
@@ -2207,12 +2124,6 @@
       let rawRepoDescription = '';
       let rawReadmeSections = [];
       let activeModalRelease = null;
-      const PRE_RELEASE_PAGE_SIZE = 4;
-      let preReleaseVisibleCount = PRE_RELEASE_PAGE_SIZE;
-      let preReleasePage = 1;
-      let preReleaseHasMore = false;
-      let preReleaseLoading = false;
-      let preReleaseLoadError = '';
 
       function makeLimiter(max) {
         let active = 0;
@@ -2316,7 +2227,7 @@
         renderReadmeSections(rawReadmeSections);
 
         if (window.__releasesState) {
-          renderReleasesUI(window.__releasesState.stable, window.__releasesState.preReleases);
+          renderReleasesUI(window.__releasesState.stable);
         }
 
         if (activeModalRelease && !document.getElementById('asset-selector-modal').classList.contains('hidden')) {
@@ -2325,7 +2236,7 @@
       }
 
       async function translateDictionaryAutomatically(targetLang) {
-        const cacheKey = `frafol_cameralink_i18n_${targetLang}`;
+        const cacheKey = `frafol_cameralink_i18n_v2_${targetLang}`;
         try {
           const cached = localStorage.getItem(cacheKey);
           if (cached) return JSON.parse(cached);
@@ -2414,18 +2325,71 @@
       }
 
       const DETECTED_OS = detectUserOS();
+      let DETECTED_ARCH = 'all';
+      let archDetectionDone = false;
+      let userManuallyPickedArch = false;
       let selectedOs = DETECTED_OS;
       let selectedArch = 'all';
+
+      function archLabel(arch) {
+        if (arch === 'arm64') return 'ARM64';
+        if (arch === 'x64') return 'x64';
+        if (arch === 'x86') return 'x86';
+        if (arch === 'universal') return 'Universal';
+        return arch;
+      }
+
+      async function detectUserArch() {
+        try {
+          if (DETECTED_OS === 'all') return 'all';
+          const uad = navigator.userAgentData;
+          if (uad && typeof uad.getHighEntropyValues === 'function') {
+            const hints = await uad.getHighEntropyValues(['architecture', 'bitness']);
+            const cpu = String((hints && hints.architecture) || '').toLowerCase();
+            const bits = String((hints && hints.bitness) || '').trim();
+            if (cpu === 'arm' && bits === '64') return 'arm64';
+            if (cpu === 'x86' && bits === '64') return 'x64';
+            if (cpu === 'x86' && bits === '32') return 'x86';
+          }
+        } catch (e) {}
+        return 'all';
+      }
+
+      function archMatches(assetArch, targetArch) {
+        if (!targetArch || targetArch === 'all') return true;
+        if (assetArch === targetArch) return true;
+        if (assetArch === 'universal' && (targetArch === 'arm64' || targetArch === 'x64')) return true;
+        return false;
+      }
+
+      function getEffectiveArch() {
+        return selectedArch !== 'all' ? selectedArch : DETECTED_ARCH;
+      }
+
+      function syncDetectedArchSelection() {
+        if (userManuallyPickedArch || DETECTED_ARCH === 'all' || selectedOs !== DETECTED_OS) return;
+        const latestRel = window.__releasesState && window.__releasesState.stable && window.__releasesState.stable[0];
+        if (!latestRel || !Array.isArray(latestRel.assets)) {
+          selectedArch = DETECTED_ARCH;
+          return;
+        }
+        const hasMatch = latestRel.assets.some(a => {
+          const m = classifyAsset(a.name);
+          return !m.isChecksum && !m.isLibrary && m.os === selectedOs && archMatches(m.arch, DETECTED_ARCH);
+        });
+        selectedArch = hasMatch ? DETECTED_ARCH : 'all';
+      }
 
       function classifyAsset(name) {
         const low = (name || '').toLowerCase();
         const isChecksum = /\.(sha256|sha512|sha1|md5|sig|asc)$/.test(low) || /checksums?\.txt$|sha\d+sums?(\.txt)?$/i.test(low);
+        const isLibrary = !isChecksum && /\.(dll|so|dylib)(\.\d+)*$/.test(low);
 
         let os = 'other';
         if (isChecksum) os = 'checksum';
-        else if (/\.(exe|msi|msix|appx)$/.test(low) || /(windows|win64|win32|win[-_.]x|[-_.]win[-_.]|[-_.]win$)/.test(low)) os = 'windows';
-        else if (/\.(dmg|pkg)$/.test(low) || /(macos|darwin|osx|mac[-_.]arm|mac[-_.]x|[-_.]mac[-_.]|[-_.]mac$|apple[-_.]?silicon)/.test(low)) os = 'macos';
-        else if (/\.(appimage|deb|rpm|flatpak|snap)$/.test(low) || /(linux|ubuntu|debian|fedora|archlinux)/.test(low)) os = 'linux';
+        else if (/\.(exe|msi|msix|appx|dll)$/.test(low) || /(windows|win64|win32|win[-_.]x|[-_.]win[-_.]|[-_.]win$)/.test(low)) os = 'windows';
+        else if (/\.(dmg|pkg|dylib)$/.test(low) || /(macos|darwin|osx|mac[-_.]arm|mac[-_.]x|[-_.]mac[-_.]|[-_.]mac$|apple[-_.]?silicon)/.test(low)) os = 'macos';
+        else if (/\.(appimage|deb|rpm|flatpak|snap)$/.test(low) || /\.so(\.\d+)*$/.test(low) || /(linux|ubuntu|debian|fedora|archlinux)/.test(low)) os = 'linux';
         else if (/\.apk$/.test(low)) os = 'android';
 
         let arch = 'any';
@@ -2439,11 +2403,17 @@
           ['.appimage', 'AppImage'], ['.tar.gz', 'TAR.GZ'], ['.tar.xz', 'TAR.XZ'], ['.tar.bz2', 'TAR.BZ2'],
           ['.tgz', 'TGZ'], ['.msix', 'MSIX'], ['.msi', 'MSI'], ['.exe', 'EXE'], ['.dmg', 'DMG'],
           ['.pkg', 'PKG'], ['.deb', 'DEB'], ['.rpm', 'RPM'], ['.flatpak', 'Flatpak'], ['.snap', 'Snap'],
+          ['.dll', 'DLL'], ['.dylib', 'DYLIB'], ['.so', 'SO'],
           ['.zip', 'ZIP'], ['.7z', '7Z'], ['.apk', 'APK']
         ];
         for (const [ext, lbl] of extMap) {
           if (low.endsWith(ext)) { format = lbl; break; }
         }
+        if (!format && /\.so(\.\d+)+$/.test(low)) format = 'SO';
+
+        const isExecutable = !isChecksum && !isLibrary && /\.(exe|msi|msix|appx|dmg|pkg|appimage|deb|rpm|flatpak|snap|apk)$/.test(low);
+        const isArchive = !isChecksum && !isLibrary && /\.(zip|7z|tar\.gz|tar\.xz|tar\.bz2|tgz)$/.test(low);
+        const isObsPlugin = isLibrary && /(^|[-_.])obs([-_.]|$)/.test(low);
 
         const variantTags = [];
         if (isChecksum) variantTags.push(activeDictionary.checksumLabel);
@@ -2457,11 +2427,69 @@
           else if (arch === 'x86') variantTags.push('x86');
           else if (arch === 'universal') variantTags.push('Universal');
           if (format) variantTags.push(format);
-          if (low.includes('portable')) variantTags.push('Portable');
+          if (isObsPlugin) variantTags.push(activeDictionary.obsPluginLabel);
+          else if (isLibrary) variantTags.push(activeDictionary.libraryLabel);
+          else if (low.includes('portable')) variantTags.push('Portable');
           else if (/setup|installer/.test(low)) variantTags.push('Installer');
         }
 
-        return { os, arch, format, isChecksum, variantTags };
+        return { os, arch, format, isChecksum, isLibrary, isExecutable, isArchive, isObsPlugin, variantTags };
+      }
+
+      function getAssetPriority(name, meta, targetArch) {
+        if (meta.isChecksum) return -1000;
+        const low = (name || '').toLowerCase();
+        let score = 0;
+
+        if (meta.isLibrary) {
+          score = -100;
+        } else if (meta.isExecutable) {
+          score = 300;
+          if (/\.(exe|dmg|appimage)$/.test(low)) score += 20;
+          else score += 10;
+          if (/setup|installer/.test(low)) score += 10;
+          else if (low.includes('portable')) score -= 2;
+        } else if (meta.isArchive) {
+          score = /(^|[-_.])obs([-_.]|$)/.test(low) ? 120 : 200;
+        } else {
+          score = 100;
+        }
+
+        if (targetArch && targetArch !== 'all') {
+          if (meta.arch === targetArch) score += 50;
+          else if (meta.arch === 'universal' && (targetArch === 'arm64' || targetArch === 'x64')) score += 40;
+        } else {
+          if (meta.os === 'macos') {
+            if (meta.arch === 'universal') score += 4;
+            else if (meta.arch === 'arm64') score += 3;
+            else if (meta.arch === 'x64') score += 2;
+          } else {
+            if (meta.arch === 'x64') score += 3;
+            else if (meta.arch === 'universal') score += 2;
+            else if (meta.arch === 'arm64') score += 1;
+          }
+        }
+
+        return score;
+      }
+
+      function compareAssets(a, b, targetOs, targetArch) {
+        const ma = a.meta || classifyAsset(a.name);
+        const mb = b.meta || classifyAsset(b.name);
+        const na = a.asset ? a.asset.name : a.name;
+        const nb = b.asset ? b.asset.name : b.name;
+
+        if (ma.isChecksum !== mb.isChecksum) return ma.isChecksum ? 1 : -1;
+        if (ma.isLibrary !== mb.isLibrary) return ma.isLibrary ? 1 : -1;
+        if (targetOs && targetOs !== 'all') {
+          const aOsHit = ma.os === targetOs ? 1 : 0;
+          const bOsHit = mb.os === targetOs ? 1 : 0;
+          if (aOsHit !== bOsHit) return bOsHit - aOsHit;
+        }
+        const pa = getAssetPriority(na, ma, targetArch);
+        const pb = getAssetPriority(nb, mb, targetArch);
+        if (pa !== pb) return pb - pa;
+        return na.localeCompare(nb);
       }
 
       function formatBytes(bytes) {
@@ -2696,7 +2724,7 @@
         if (releaseBody && !tableHit) {
           const lines = releaseBody.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
           const tokens = lowerName
-            .replace(/\.(exe|msi|msix|dmg|pkg|appimage|deb|rpm|zip|tar\.gz|tar\.xz|tgz|7z|apk)$/i, '')
+            .replace(/\.(exe|msi|msix|dmg|pkg|appimage|deb|rpm|dll|dylib|so|zip|tar\.gz|tar\.xz|tgz|7z|apk)$/i, '')
             .split(/[-_.]/)
             .filter(t => t.length >= 3 && !['camera', 'link', 'cameralink', 'frafol', 'release', 'debug', 'app'].includes(t) && !/^v?\d+$/.test(t));
 
@@ -2800,14 +2828,9 @@
 
       function applyReleases(list) {
         const stable = list.filter(r => !r.prerelease);
-        const preReleases = list.filter(r => r.prerelease);
-        preReleaseVisibleCount = Math.min(PRE_RELEASE_PAGE_SIZE, preReleases.length);
-        preReleasePage = 1;
-        preReleaseHasMore = list.length >= 50;
-        preReleaseLoading = false;
-        preReleaseLoadError = '';
-        window.__releasesState = { stable, preReleases };
-        renderReleasesUI(stable, preReleases);
+        window.__releasesState = { stable };
+        syncDetectedArchSelection();
+        renderReleasesUI(stable);
         renderPlatformUI();
       }
 
@@ -2869,7 +2892,7 @@
       /* ----------------------------------------------------------------------
          4. RENDERERS: RELEASES, PLATFORM FINDER & README
          ---------------------------------------------------------------------- */
-      function renderReleasesUI(stableList, preReleaseList) {
+      function renderReleasesUI(stableList) {
         const latestStable = stableList[0];
         const olderStables = stableList.slice(1);
         const primaryBtn = document.getElementById('primary-stable-download-btn');
@@ -2891,19 +2914,13 @@
             openAssetSelectorModal(latestStable);
           };
         } else {
-          const fallbackRel = preReleaseList[0];
           metaEl.textContent = activeDictionary.noStableAvailable;
-          primaryBtn.onclick = () => {
-            if (fallbackRel) openAssetSelectorModal(fallbackRel);
-            else window.open('https://github.com/frafol/camera-link/releases', '_blank', 'noopener,noreferrer');
-          };
-          document.getElementById('hero-changelog-link').onclick = () => {
-            if (fallbackRel) openAssetSelectorModal(fallbackRel);
-            else window.open('https://github.com/frafol/camera-link/releases', '_blank', 'noopener,noreferrer');
-          };
+          const openReleases = () => window.open('https://github.com/frafol/camera-link/releases', '_blank', 'noopener,noreferrer');
+          primaryBtn.onclick = openReleases;
+          document.getElementById('hero-changelog-link').onclick = openReleases;
           document.getElementById('latest-notes-trigger').onclick = () => {
             closeAllPopovers();
-            if (fallbackRel) openAssetSelectorModal(fallbackRel);
+            openReleases();
           };
         }
 
@@ -2948,125 +2965,12 @@
           });
         }
 
-        // Pre-releases section
-        const preContainer = document.getElementById('prerelease-list-container');
-        document.getElementById('prerelease-count-text').textContent =
-          `${preReleaseList.length}${preReleaseHasMore ? '+' : ''} ${activeDictionary.buildsAvailable}`;
-        preContainer.innerHTML = '';
-
-        if (preReleaseList.length === 0) {
-          preContainer.innerHTML = `
-            <div class="col-span-full p-6 text-center rounded-m3-lg m3-glass text-sm opacity-80">
-              ${escapeHtml(activeDictionary.noPreReleases)}
-            </div>`;
-        } else {
-          preReleaseList.slice(0, preReleaseVisibleCount).forEach((rel, idx) => {
-            const bins = (rel.assets || []).filter(a => !classifyAsset(a.name).isChecksum);
-            const assetSummary = bins.length > 0
-              ? `${bins.length} file${bins.length === 1 ? '' : 's'} (${bins.map(a => a.name).join(', ')})`
-              : `${(rel.assets || []).length} assets`;
-
-            const card = document.createElement('div');
-            card.className = 'm3-glass m3-card-interactive rounded-m3-lg p-5 flex flex-col justify-between gap-4';
-
-            const latestTagHtml = idx === 0
-              ? `<span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider"
-                       style="background-color: var(--md-sys-color-tertiary); color: var(--md-sys-color-on-tertiary);">
-                   ${escapeHtml(activeDictionary.latestBadge)}
-                 </span>`
-              : '';
-
-            card.innerHTML = `
-              <div>
-                <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-                  <div class="flex items-center gap-2">
-                    <span class="font-mono font-extrabold text-base" style="color: var(--md-sys-color-tertiary);">${escapeHtml(rel.tag_name)}</span>
-                    ${latestTagHtml}
-                  </div>
-                  <span class="text-xs font-medium opacity-75">${escapeHtml(formatDate(rel.published_at))}</span>
-                </div>
-                <h3 class="font-bold text-sm sm:text-base mb-1.5 line-clamp-1" style="color: var(--md-sys-color-on-surface);">
-                  ${escapeHtml(rel.name || rel.tag_name)}
-                </h3>
-                <p class="text-xs font-mono opacity-75 truncate">${escapeHtml(assetSummary)}</p>
-              </div>
-              <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t"
-                   style="border-color: color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent);">
-                <button type="button" class="pre-notes-btn px-3 py-1.5 rounded-full text-xs font-bold inline-flex items-center gap-1 hover:bg-black/5 dark:hover:bg-white/5"
-                        style="color: var(--md-sys-color-on-surface-variant);">
-                  <span class="material-symbols-rounded text-[16px]">description</span>
-                  <span>${escapeHtml(activeDictionary.changelogBtn)}</span>
-                </button>
-                <button type="button"
-                        class="pre-download-btn m3-ripple px-4 py-2 rounded-full text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition-transform hover:scale-105"
-                        style="background-color: var(--md-sys-color-tertiary); color: var(--md-sys-color-on-tertiary);">
-                  <span class="material-symbols-rounded text-[16px]">download</span>
-                  <span>${escapeHtml(activeDictionary.chooseFileBtn)}</span>
-                </button>
-              </div>
-            `;
-
-            card.querySelector('.pre-notes-btn').addEventListener('click', () => openAssetSelectorModal(rel));
-            card.querySelector('.pre-download-btn').addEventListener('click', () => openAssetSelectorModal(rel));
-            preContainer.appendChild(card);
-          });
-        }
-
-        const pagination = document.getElementById('prerelease-pagination');
-        const moreButton = document.getElementById('prerelease-more-btn');
-        const moreLabel = document.getElementById('prerelease-more-label');
-        const pageStatus = document.getElementById('prerelease-page-status');
-        const canLoadMore = preReleaseVisibleCount < preReleaseList.length || preReleaseHasMore;
-        pagination.style.display = canLoadMore ? 'flex' : 'none';
-        pagination.setAttribute('aria-busy', preReleaseLoading ? 'true' : 'false');
-        moreButton.disabled = preReleaseLoading;
-        moreButton.setAttribute('aria-label', activeDictionary.showMorePreReleases);
-        moreLabel.textContent = preReleaseLoading
-          ? activeDictionary.loadingMorePreReleases
-          : activeDictionary.showMorePreReleases;
-        pageStatus.textContent = preReleaseLoadError || activeDictionary.showingPreReleases
-          .replace('{shown}', Math.min(preReleaseVisibleCount, preReleaseList.length))
-          .replace('{total}', preReleaseList.length);
       }
-
-      async function revealMorePreReleases() {
-        if (preReleaseLoading || !window.__releasesState) return;
-        const state = window.__releasesState;
-        if (preReleaseVisibleCount < state.preReleases.length) {
-          preReleaseVisibleCount = Math.min(state.preReleases.length, preReleaseVisibleCount + PRE_RELEASE_PAGE_SIZE);
-          preReleaseLoadError = '';
-          renderReleasesUI(state.stable, state.preReleases);
-          return;
-        }
-        if (!preReleaseHasMore) return;
-
-        preReleaseLoading = true;
-        preReleaseLoadError = '';
-        renderReleasesUI(state.stable, state.preReleases);
-        try {
-          const nextPage = preReleasePage + 1;
-          const raw = await ghJson(`${GH_API}/releases?per_page=50&page=${nextPage}`);
-          if (!Array.isArray(raw)) throw new Error('Unexpected GitHub releases response');
-          const olderPreReleases = raw.filter(r => !r.draft && r.prerelease).map(slimRelease);
-          const knownTags = new Set(state.preReleases.map(r => r.tag_name));
-          state.preReleases.push(...olderPreReleases.filter(r => !knownTags.has(r.tag_name)));
-          preReleasePage = nextPage;
-          preReleaseHasMore = raw.length >= 50;
-          preReleaseVisibleCount = Math.min(state.preReleases.length, preReleaseVisibleCount + PRE_RELEASE_PAGE_SIZE);
-        } catch (error) {
-          console.error('Unable to load older pre-releases:', error);
-          preReleaseLoadError = activeDictionary.loadMorePreReleasesFailed;
-        } finally {
-          preReleaseLoading = false;
-          renderReleasesUI(state.stable, state.preReleases);
-        }
-      }
-
-      document.getElementById('prerelease-more-btn').addEventListener('click', revealMorePreReleases);
 
       function renderPlatformUI() {
         const osBox = document.getElementById('plat-os-list');
         const archBox = document.getElementById('plat-arch-chips');
+        const archHint = document.getElementById('plat-arch-hint');
         const resBox = document.getElementById('plat-result');
         if (!osBox || !archBox || !resBox) return;
 
@@ -3107,6 +3011,8 @@
           btn.addEventListener('click', () => {
             selectedOs = def.id;
             selectedArch = 'all';
+            userManuallyPickedArch = false;
+            syncDetectedArchSelection();
             renderPlatformUI();
           });
           osBox.appendChild(btn);
@@ -3116,6 +3022,10 @@
         const osPool = selectedOs === 'all' ? binaries : binaries.filter(x => x.meta.os === selectedOs);
         const presentArches = new Set(osPool.map(x => x.meta.arch).filter(a => ['x64', 'arm64', 'x86', 'universal'].includes(a)));
         archBox.innerHTML = '';
+        if (archHint) {
+          archHint.classList.add('hidden');
+          archHint.textContent = '';
+        }
         if (presentArches.size > 1) {
           const chipDefs = [
             { id: 'all', label: D.platArchAll },
@@ -3129,14 +3039,23 @@
             const chip = document.createElement('button');
             chip.type = 'button';
             chip.className = 'plat-chip';
-            chip.textContent = c.label;
+            const showArchDetected = selectedOs === DETECTED_OS && DETECTED_ARCH !== 'all' && c.id === DETECTED_ARCH;
+            chip.innerHTML = `<span>${escapeHtml(c.label)}</span>${showArchDetected ? `<span class="plat-detected">${escapeHtml(D.platDetected)}</span>` : ''}`;
             chip.setAttribute('aria-pressed', selectedArch === c.id ? 'true' : 'false');
             chip.addEventListener('click', () => {
               selectedArch = c.id;
+              userManuallyPickedArch = true;
               renderPlatformUI();
             });
             archBox.appendChild(chip);
           });
+
+          if (archHint && archDetectionDone && selectedOs === DETECTED_OS) {
+            archHint.classList.remove('hidden');
+            archHint.textContent = DETECTED_ARCH !== 'all'
+              ? D.platArchDetectedNote.replace('{arch}', archLabel(DETECTED_ARCH))
+              : D.platArchUnknownNote;
+          }
         }
 
         // Highlight detected OS pill inside mockup card
@@ -3163,10 +3082,12 @@
               </a>
             </div>`;
         } else {
-          const filtered = osPool.filter(x => selectedArch === 'all' || x.meta.arch === selectedArch);
-          const listToShow = filtered.length > 0 && selectedOs === 'all' && selectedArch === 'all'
+          const effectiveArch = getEffectiveArch();
+          const sortTargetOs = selectedOs !== 'all' ? selectedOs : DETECTED_OS;
+          const filtered = osPool.filter(x => archMatches(x.meta.arch, selectedArch));
+          const listToShow = (filtered.length > 0 && selectedOs === 'all' && selectedArch === 'all'
             ? filtered.concat(classified.filter(x => x.meta.isChecksum))
-            : filtered;
+            : filtered).slice().sort((a, b) => compareAssets(a, b, sortTargetOs, effectiveArch));
 
           if (listToShow.length === 0) {
             html += `
@@ -3179,9 +3100,13 @@
                 </button>
               </div>`;
           } else {
-            listToShow.forEach((item, idx) => {
+            const recommendedItem = selectedOs !== 'all'
+              ? listToShow.find(x => !x.meta.isChecksum && !x.meta.isLibrary)
+              : null;
+
+            listToShow.forEach((item) => {
               const a = item.asset;
-              const isRec = selectedOs !== 'all' && !item.meta.isChecksum && idx === 0;
+              const isRec = item === recommendedItem;
               const tagsHtml = item.meta.variantTags.map(t =>
                 `<span class="plat-tag">${escapeHtml(t)}</span>`
               ).join('');
@@ -3191,7 +3116,7 @@
               ].filter(Boolean).join(' • ');
 
               html += `
-                <div class="plat-file-card ${isRec ? 'is-recommended' : ''} ${item.meta.isChecksum ? 'asset-checksum-card' : ''}">
+                <div class="plat-file-card ${isRec ? 'is-recommended' : ''} ${item.meta.isLibrary ? 'asset-library-card' : ''} ${item.meta.isChecksum ? 'asset-checksum-card' : ''}">
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-2 mb-1">
                       ${isRec ? `<span class="plat-tag plat-tag-accent">${escapeHtml(D.platYourOs)}</span>` : ''}
@@ -3240,6 +3165,7 @@
           resetBtn.addEventListener('click', () => {
             selectedOs = 'all';
             selectedArch = 'all';
+            userManuallyPickedArch = true;
             renderPlatformUI();
           });
         }
@@ -3379,9 +3305,7 @@
       async function openAssetSelectorModal(release) {
         activeModalRelease = release;
         document.getElementById('modal-release-tag').textContent = release.tag_name;
-        document.getElementById('modal-release-type').textContent = release.prerelease
-          ? activeDictionary.experimentalBadge
-          : activeDictionary.navStable;
+        document.getElementById('modal-release-type').textContent = activeDictionary.navStable;
         document.getElementById('modal-release-date').textContent = formatDate(release.published_at);
         document.getElementById('modal-release-title').textContent = release.name || `Camera Link ${release.tag_name}`;
         document.getElementById('modal-github-release-link').href = release.html_url || 'https://github.com/frafol/camera-link/releases';
@@ -3395,16 +3319,14 @@
         listEl.innerHTML = '';
 
         const rawAssets = Array.isArray(release.assets) ? release.assets.slice() : [];
-        // Sort: matching user's OS first, then binaries, then checksums last
-        rawAssets.sort((a, b) => {
-          const ma = classifyAsset(a.name);
-          const mb = classifyAsset(b.name);
-          if (ma.isChecksum !== mb.isChecksum) return ma.isChecksum ? 1 : -1;
-          const aHit = DETECTED_OS !== 'all' && ma.os === DETECTED_OS ? 1 : 0;
-          const bHit = DETECTED_OS !== 'all' && mb.os === DETECTED_OS ? 1 : 0;
-          if (aHit !== bHit) return bHit - aHit;
-          return a.name.localeCompare(b.name);
-        });
+        // Sort: executables matching user's OS & arch first, then other executables, then libraries (.dll/.so/.dylib), then checksums last
+        rawAssets.sort((a, b) => compareAssets(a, b, DETECTED_OS, DETECTED_ARCH));
+        const recommendedAsset = DETECTED_OS !== 'all'
+          ? rawAssets.find(a => {
+              const m = classifyAsset(a.name);
+              return !m.isChecksum && !m.isLibrary && m.os === DETECTED_OS;
+            })
+          : null;
 
         countEl.textContent = `${rawAssets.length} file${rawAssets.length === 1 ? '' : 's'}`;
 
@@ -3419,7 +3341,7 @@
             const noteRaw = extractAssetDescriptionFromRelease(asset.name, release.body);
             const noteCached = noteRaw ? getTranslatedSync(noteRaw, currentLang) : '';
             const noteText = noteRaw ? (noteCached !== null ? noteCached : noteRaw) : '';
-            const isUserOs = DETECTED_OS !== 'all' && meta.os === DETECTED_OS && !meta.isChecksum;
+            const isUserOs = !!recommendedAsset && asset === recommendedAsset;
 
             const tagsHtml = meta.variantTags.map(t => `
               <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold"
@@ -3438,6 +3360,7 @@
 
             const card = document.createElement('div');
             card.className = 'p-4 rounded-m3-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors'
+              + (meta.isLibrary ? ' asset-library-card' : '')
               + (meta.isChecksum ? ' asset-checksum-card' : '');
             card.style.backgroundColor = 'var(--md-sys-color-surface-container-low)';
             card.style.borderColor = isUserOs ? 'var(--md-sys-color-primary)' : 'var(--md-sys-color-outline-variant)';
@@ -3898,6 +3821,15 @@
         setLanguage(initialLang);
 
         fetchGitHubData();
+        detectUserArch().then((arch) => {
+          DETECTED_ARCH = arch;
+          archDetectionDone = true;
+          syncDetectedArchSelection();
+          renderPlatformUI();
+          if (activeModalRelease && !document.getElementById('asset-selector-modal').classList.contains('hidden')) {
+            openAssetSelectorModal(activeModalRelease);
+          }
+        });
 
         requestAnimationFrame(() => setTimeout(initInteractiveCanvas, 0));
 
