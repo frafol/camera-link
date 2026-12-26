@@ -303,7 +303,7 @@ fn build_virtual_camera() {
     println!("cargo:rerun-if-changed={}", vcam_dir.display());
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "windows" && std::env::var_os("CAMERA_LINK_SKIP_VCAM_DLL").is_none() {
+    if target_os == "windows" && std::env::var_os("CAMERA_LINK_BUILD_VCAM_DLL").is_some() {
         build_virtual_camera_dll(&vcam_dir, &out_dir, &dll);
     } else {
         write_placeholder(&dll);
