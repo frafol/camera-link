@@ -351,8 +351,6 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
              build with e.g. x86_64-pc-windows-msvc or aarch64-pc-windows-msvc"
         );
     }
-    let release = std::env::var("PROFILE").as_deref() != Ok("debug");
-
     let src_dir = vcam_dir.join("src");
     // Explicit source list, mirroring the upstream softcam projects:
     // the filter/sender translation unit, softcamcore, and the
@@ -396,6 +394,16 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     let mut cc_build = cc::Build::new();
     cc_build
         .cpp(true)
+        // The embedded DLL is always a release-CRT build, whatever
+        // the cargo profile: cc compiles with /MD (release CRT), so
+        // defining _DEBUG in a debug-profile build (CI Clippy) made
+        // the STL headers reference _CrtDbgReport from the debug CRT
+        // and the DLL link failed with LNK2019/LNK1120. Pin debug
+        // info, optimization and the dynamic release CRT here, and
+        // define NDEBUG (never _DEBUG) below.
+        .debug(false)
+        .opt_level(2)
+        .static_crt(false)
         // Upstream builds these sources at /W3; cc's default -Wall
         // for MSVC turns the pre-C++17 Base Classes into a wall of
         // diagnostics. Keep the vendored code quiet.
@@ -412,12 +420,8 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
         .define("_USRDLL", None)
         .define("UNICODE", None)
         .define("_UNICODE", None)
-        .define("_CRT_SECURE_NO_WARNINGS", None);
-    if release {
-        cc_build.define("NDEBUG", None);
-    } else {
-        cc_build.define("_DEBUG", None);
-    }
+        .define("_CRT_SECURE_NO_WARNINGS", None)
+        .define("NDEBUG", None);
     // Capture the compiler (for link.exe location and environment)
     // before compiling.
     let compiler = cc_build.get_compiler();
@@ -488,14 +492,12 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
         }
         _ => {}
     }
-    if release {
-        cmd.args(["/OPT:REF", "/OPT:ICF"]);
-    }
+    cmd.args(["/OPT:REF", "/OPT:ICF"]);
     cmd.arg(&static_lib);
     // strmiids/winmm/ole32/oleaut32/uuid/advapi32/user32/gdi32 cover
     // the DirectShow, COM, multimedia-timer and registry calls;
     // kernel32/shell32 are the remaining upstream defaults. The CRT
-    // import library is recorded in the objects by cc's /MD or /MDd.
+    // import library is recorded in the objects by cc's /MD.
     // The full upstream softcam AdditionalDependencies list plus
     // strmiids: the Base Classes reference comdlg32/winspool/odbc32
     // entry points even though this filter never calls them.
