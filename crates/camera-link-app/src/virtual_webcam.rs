@@ -311,7 +311,6 @@ impl VirtualWebcam {
                 &mut self.bgr,
             );
             sender.send_frame(&self.bgr);
-            return;
         }
         #[cfg(not(target_os = "windows"))]
         {
