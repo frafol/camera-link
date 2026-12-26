@@ -415,10 +415,35 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
         cc_build.define("_DEBUG", None);
     }
     // Capture the compiler (for link.exe location and environment)
-    // before compile() consumes the configuration.
+    // before compiling.
     let compiler = cc_build.get_compiler();
-    cc_build.compile("camera_link_vcam_static");
-    let static_lib = out_dir.join("camera_link_vcam_static.lib");
+    // Deliberately NOT cc_build.compile(): that emits
+    // cargo:rustc-link-lib for the static library, and rustc links
+    // MSVC native static libraries with /WHOLEARCHIVE, which would
+    // pull every DirectShow object into the app/test binaries and
+    // fail their link with unresolved strmiids/COM symbols. The
+    // archive is only an intermediate for the DLL link below; the
+    // app embeds the finished DLL and must not link the objects.
+    let objects = match cc_build.try_compile_intermediates() {
+        Ok(objects) => objects,
+        Err(err) => {
+            for line in err.to_string().lines().take(30) {
+                println!("cargo:warning=vcam compile: {line}");
+            }
+            panic!("compiling virtual webcam C++ sources failed: {err}");
+        }
+    };
+    let static_lib = cc_build.create_archive("camera_link_vcam_static", &objects);
+    // On MSVC create_archive returns the lib<name>.a path and places
+    // <name>.lib next to it; link.exe wants the .lib copy.
+    let static_lib = {
+        let lib_copy = out_dir.join("camera_link_vcam_static.lib");
+        if lib_copy.is_file() {
+            lib_copy
+        } else {
+            static_lib
+        }
+    };
     assert!(
         static_lib.is_file(),
         "virtual webcam static library missing: {}",
@@ -491,6 +516,9 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
+        for line in stdout.lines().chain(stderr.lines()).take(30) {
+            println!("cargo:warning=vcam link: {line}");
+        }
         panic!(
             "linking camera_link_vcam.dll failed ({})\n--- link stdout ---\n{stdout}\n--- link stderr ---\n{stderr}",
             output.status
