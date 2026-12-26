@@ -303,8 +303,37 @@ fn build_virtual_camera() {
     println!("cargo:rerun-if-changed={}", vcam_dir.display());
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // TEMPORARY diagnostic: surface DLL build failures as a
+    // compile_error! so the CI annotation carries the real MSVC
+    // error. Remove once Windows CI is green.
+    let diag = out_dir.join("vcam_diag.rs");
+    let _ = std::fs::write(&diag, "");
     if target_os == "windows" {
-        build_virtual_camera_dll(&vcam_dir, &out_dir, &dll);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build_virtual_camera_dll(&vcam_dir, &out_dir, &dll);
+        }));
+        if let Err(payload) = result {
+            let message = if let Some(text) = payload.downcast_ref::<&str>() {
+                (*text).to_string()
+            } else if let Some(text) = payload.downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            let escaped: String = message
+                .chars()
+                .take(1800)
+                .map(|c| match c {
+                    '"' | '\\' | '\n' | '\r' => '|',
+                    other => other,
+                })
+                .collect();
+            let _ = std::fs::write(
+                &diag,
+                format!("compile_error!(\"VCAM_DIAG: {escaped}\");\n"),
+            );
+            write_placeholder(&dll);
+        }
     } else {
         write_placeholder(&dll);
     }

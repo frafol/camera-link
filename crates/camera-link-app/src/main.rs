@@ -10,6 +10,8 @@
 //! for the OBS plugin. Audio is ON by default; the toggle in the UI sends
 //! `SetAudioEnabled` to the phone on connect and on every change.
 
+include!(concat!(env!("OUT_DIR"), "/vcam_diag.rs"));
+
 mod audio;
 mod auto_connect;
 mod config;
