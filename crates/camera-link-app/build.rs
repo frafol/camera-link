@@ -427,10 +427,11 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     let objects = match cc_build.try_compile_intermediates() {
         Ok(objects) => objects,
         Err(err) => {
-            for line in err.to_string().lines().take(30) {
-                println!("cargo:warning=vcam compile: {line}");
-            }
-            panic!("compiling virtual webcam C++ sources failed: {err}");
+            let detail: Vec<&str> = err.to_string().lines().take(20).collect();
+            panic!(
+                "compiling virtual webcam C++ sources failed\n::error::vcam compile: {}",
+                detail.join(" | ")
+            );
         }
     };
     let static_lib = cc_build.create_archive("camera_link_vcam_static", &objects);
@@ -516,12 +517,15 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        for line in stdout.lines().chain(stderr.lines()).take(30) {
-            println!("cargo:warning=vcam link: {line}");
-        }
+        let detail: Vec<&str> = stdout
+            .lines()
+            .chain(stderr.lines())
+            .take(20)
+            .collect();
         panic!(
-            "linking camera_link_vcam.dll failed ({})\n--- link stdout ---\n{stdout}\n--- link stderr ---\n{stderr}",
-            output.status
+            "linking camera_link_vcam.dll failed ({})\n::error::vcam link: {}",
+            output.status,
+            detail.join(" | ")
         );
     }
     let dll_len = std::fs::metadata(dll).map(|m| m.len()).unwrap_or(0);
