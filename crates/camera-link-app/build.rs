@@ -396,6 +396,10 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     let mut cc_build = cc::Build::new();
     cc_build
         .cpp(true)
+        // Upstream builds these sources at /W3; cc's default -Wall
+        // for MSVC turns the pre-C++17 Base Classes into a wall of
+        // diagnostics. Keep the vendored code quiet.
+        .warnings(false)
         .files(&sources)
         .include(&src_dir)
         .include(src_dir.join("baseclasses"))
