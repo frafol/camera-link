@@ -13,6 +13,7 @@
 mod audio;
 mod config;
 mod i18n;
+mod platform_tools;
 mod stream;
 mod theme;
 mod tray;
@@ -26,6 +27,11 @@ use std::time::Duration;
 
 fn main() -> eframe::Result {
     link_core::log(concat!("app start v", env!("CARGO_PKG_VERSION")));
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        link_core::log(&format!("panic: {info}"));
+        default_hook(info);
+    }));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Camera Link")
         .with_inner_size([1120.0, 780.0])
@@ -257,7 +263,7 @@ impl App {
             let result = if adb::adb_available() {
                 Ok(adb::adb_program().into())
             } else {
-                download_platform_tools(&i18n)
+                platform_tools::download(&i18n)
             };
             let _ = tx.send(result);
         });
@@ -662,8 +668,11 @@ impl App {
             let (mark, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
             ui.painter()
                 .circle_filled(mark.center(), 12.5, theme::PRIMARY_CONTAINER);
-            ui.painter()
-                .circle_stroke(mark.center(), 10.0, egui::Stroke::new(2.0, theme::PRIMARY));
+            ui.painter().circle_stroke(
+                mark.center(),
+                10.0,
+                egui::Stroke::new(2.0_f32, theme::PRIMARY),
+            );
             ui.painter()
                 .circle_filled(mark.center(), 4.2, theme::PRIMARY);
             ui.add_space(2.0);
@@ -690,7 +699,7 @@ impl App {
                 egui::Frame::new()
                     .fill(pill_bg)
                     .stroke(egui::Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if streaming {
                             theme::SUCCESS.gamma_multiply(0.45)
                         } else {
@@ -735,7 +744,7 @@ impl App {
         // Full-width segmented pill navigation bar.
         egui::Frame::new()
             .fill(theme::SURFACE_CONTAINER)
-            .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+            .stroke(egui::Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
             .corner_radius(egui::CornerRadius::same(16))
             .inner_margin(egui::Margin::same(5))
             .show(ui, |ui| {
@@ -765,7 +774,7 @@ impl App {
                         )
                         .fill(bg)
                         .stroke(if active {
-                            egui::Stroke::new(1.0, theme::PRIMARY.gamma_multiply(0.4 * anim))
+                            egui::Stroke::new(1.0_f32, theme::PRIMARY.gamma_multiply(0.4 * anim))
                         } else {
                             egui::Stroke::NONE
                         })
@@ -1089,7 +1098,7 @@ impl App {
         painter.rect_stroke(
             hero,
             26.0,
-            egui::Stroke::new(1.0, theme::OUTLINE_VARIANT),
+            egui::Stroke::new(1.0_f32, theme::OUTLINE_VARIANT),
             egui::StrokeKind::Inside,
         );
         let active_anim = self.phase == Phase::Connecting || self.adb_rx.is_some();
@@ -1125,7 +1134,7 @@ impl App {
                 center,
                 22.0 + i as f32 * 13.0 + pulse * amp,
                 egui::Stroke::new(
-                    if active_anim { 2.8 } else { 2.0 },
+                    if active_anim { 2.8_f32 } else { 2.0_f32 },
                     color.gamma_multiply(base_alpha + pulse * 0.55),
                 ),
             );
@@ -1171,7 +1180,7 @@ impl App {
         // Status banner with animated activity indicator when working.
         egui::Frame::new()
             .fill(theme::SURFACE_CONTAINER)
-            .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+            .stroke(egui::Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
             .corner_radius(egui::CornerRadius::same(14))
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
@@ -1225,7 +1234,10 @@ impl App {
             ui.add_space(8.0);
             egui::Frame::new()
                 .fill(theme::ERROR_CONTAINER)
-                .stroke(egui::Stroke::new(1.0, theme::ERROR.gamma_multiply(0.45)))
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    theme::ERROR.gamma_multiply(0.45),
+                ))
                 .corner_radius(egui::CornerRadius::same(14))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
@@ -1674,55 +1686,6 @@ fn download_and_install_obs_plugin(i18n: &i18n::I18n) -> Result<String, String> 
         .replacen("{}", &target.display().to_string(), 1))
 }
 
-fn download_platform_tools(i18n: &i18n::I18n) -> Result<std::path::PathBuf, String> {
-    let (url, exe) = if cfg!(target_os = "windows") {
-        (
-            "https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
-            "adb.exe",
-        )
-    } else if cfg!(target_os = "macos") {
-        (
-            "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip",
-            "adb",
-        )
-    } else {
-        (
-            "https://dl.google.com/android/repository/platform-tools-latest-linux.zip",
-            "adb",
-        )
-    };
-    let dir = std::env::temp_dir().join("camera-link-platform-tools");
-    let adb = dir.join("platform-tools").join(exe);
-    if adb.exists() {
-        return Ok(adb);
-    }
-    let mut bytes = Vec::new();
-    ureq::get(url)
-        .timeout(std::time::Duration::from_secs(120))
-        .call()
-        .map_err(|e| {
-            i18n.t("Platform-tools download failed: {}")
-                .replacen("{}", &e.to_string(), 1)
-        })?
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| {
-        i18n.t("Platform-tools archive invalid: {}")
-            .replacen("{}", &e.to_string(), 1)
-    })?;
-    archive.extract(&dir).map_err(|e| {
-        i18n.t("Platform-tools extract failed: {}")
-            .replacen("{}", &e.to_string(), 1)
-    })?;
-    if adb.exists() {
-        Ok(adb)
-    } else {
-        Err(i18n.t("ADB not found after platform-tools download").into())
-    }
-}
-
 impl App {
     fn poll_adb_download(&mut self) {
         if let Some(rx) = &self.adb_rx {
@@ -1731,7 +1694,7 @@ impl App {
                     self.adb_rx = None;
                     match result {
                         Ok(adb_path) => {
-                            std::env::set_var("CAMERA_LINK_ADB", &adb_path);
+                            adb::set_adb_path(adb_path);
                             self.status = self
                                 .i18n
                                 .t("Platform-tools ready. Connecting through ADB... (USB debugging must be on, accept the prompt on the phone)")

@@ -14,8 +14,23 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+static DOWNLOADED_ADB: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+
+/// Uses the given executable from now on, unless the user set
+/// `CAMERA_LINK_ADB`.
+pub fn set_adb_path(path: std::path::PathBuf) {
+    if let Ok(mut slot) = DOWNLOADED_ADB.write() {
+        *slot = Some(path);
+    }
+}
+
 pub fn adb_program() -> std::ffi::OsString {
-    std::env::var_os("CAMERA_LINK_ADB").unwrap_or_else(|| "adb".into())
+    std::env::var_os("CAMERA_LINK_ADB")
+        .or_else(|| {
+            let slot = DOWNLOADED_ADB.read().ok()?;
+            slot.clone().map(Into::into)
+        })
+        .unwrap_or_else(|| "adb".into())
 }
 
 pub fn adb_command() -> Command {
