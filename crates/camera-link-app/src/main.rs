@@ -352,6 +352,12 @@ impl App {
                 ))
                 .color(theme::ON_SURFACE_VARIANT),
             );
+            // Honest per-platform status (Linux v4l2loopback setup,
+            // Windows filter registration, macOS OBS fallback).
+            ui.label(
+                egui::RichText::new(virtual_webcam::VirtualWebcam::platform_status())
+                    .color(theme::ON_SURFACE_VARIANT),
+            );
         }
     }
 

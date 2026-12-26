@@ -11,16 +11,23 @@
 //!   `crates/virtual-camera-windows`. The filter DLL must be built with
 //!   MSVC and registered once (per-user); until then apps cannot see
 //!   the camera. Status says so.
-//! - macOS: a CoreMediaIO system extension is required and must be
-//!   signed/notarized with an Apple Developer ID; scaffold lives in
-//!   `crates/virtual-camera-macos`. Until then the status points to
-//!   the OBS Virtual Camera fallback. No fake device is claimed.
+//! - macOS: not available. A CoreMediaIO system extension would need
+//!   Apple Developer ID signing/notarization, which this project does
+//!   not use; the status points to the OBS Virtual Camera fallback.
+//!   No fake device is claimed.
 
+// Only the Linux v4l2loopback writer needs `Write::write_all`.
+#[cfg(target_os = "linux")]
 use std::io::Write;
 
 pub struct VirtualWebcam {
     enabled: bool,
-    pub status: String,
+    // Live per-frame status, owned by the decoder thread. The UI shows
+    // `platform_status()` next to the toggle; surfacing this live value
+    // would need a channel back to the UI thread, so it is write-only
+    // for now (kept for diagnostics and that future channel).
+    #[allow(dead_code)]
+    status: String,
     buffer: Vec<u8>,
     #[cfg(target_os = "linux")]
     device: Option<std::fs::File>,
@@ -67,7 +74,7 @@ impl VirtualWebcam {
         }
         #[cfg(target_os = "macos")]
         {
-            "macOS: a signed CoreMediaIO system extension is required (Apple Developer ID + notarization), scaffold in crates/virtual-camera-macos. Until then use OBS Virtual Camera with the Camera Link source."
+            "macOS: virtual webcam output is not available (it would need a signed CoreMediaIO system extension). Use OBS Virtual Camera with the Camera Link source instead."
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
