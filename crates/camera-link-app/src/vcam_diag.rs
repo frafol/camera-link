@@ -1,1 +1,0 @@
-// Temporary CI diagnostic placeholder.
