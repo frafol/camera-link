@@ -393,7 +393,7 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     std::fs::create_dir_all(&obj_dir).expect("create virtual webcam object directory");
 
     let mut cc_build = cc::Build::new();
-    cc_build.cpp(true).std("c++17");
+    cc_build.cpp(true);
     let compiler = cc_build.get_compiler();
 
     let mut cmd = Command::new(compiler.path());
@@ -404,12 +404,12 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     cmd.arg("/nologo")
         .arg("/LD") // build a DLL
         .arg("/EHsc")
-        .arg("/std:c++17")
-        .arg("/permissive-")
+        // No /std or /permissive-: the vendored DirectShow Base
+        // Classes are pre-C++17 code and upstream builds them with
+        // the compiler default standard and conformance off.
         .arg("/sdl")
         .arg("/W3")
-        .arg("/utf-8")
-        .arg("/MP"); // parallel compile of the translation units
+        .arg("/utf-8");
     if release {
         // Match the Rust MSVC default dynamic CRT; the DLL is loaded
         // both by this app and by arbitrary DirectShow consumers, so
