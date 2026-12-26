@@ -1,9 +1,16 @@
 name: CI
 
+# v7: pinned runners (never *-latest), current action majors, read-only
+# token, per-job timeouts, explicit macOS deployment target. No Apple
+# Developer ID / signing secrets / notarization anywhere in this repo:
+# macOS builds are ad-hoc signed in the release workflow only.
 on:
   push:
     branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -13,15 +20,21 @@ jobs:
   test:
     name: Test & build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+        os: [ubuntu-24.04, macos-15, macos-15-intel, windows-2025, windows-11-arm]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.os }}
       - name: Linux USB/GUI dependencies
         if: runner.os == 'Linux'
         run: |
@@ -42,17 +55,34 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          # No libobs download: -undefined dynamic_lookup resolves libobs
+          # symbols from the OBS process at load time.
           RUSTFLAGS="-C link-arg=-Wl,-undefined,dynamic_lookup" OBS_API_VER=31.0.0 cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
           plugin=crates/obs-plugin/target/release/libcamera_link_obs.dylib
+          test -s "$plugin"
           file "$plugin"
-          nm -gU "$plugin" | grep -q obs_module_load
+          # Exported OBS entry points must all be present.
+          for symbol in obs_module_load obs_module_unload obs_module_ver obs_module_name obs_module_description obs_module_set_pointer; do
+            nm -gU "$plugin" | grep -q " $symbol\$" || { echo "::error::OBS plugin does not export $symbol"; exit 1; }
+          done
+          # Undefined symbols may only be libobs/system symbols: an
+          # undefined internal (camera_link) symbol means a broken link
+          # that dynamic_lookup would otherwise hide until OBS loads it.
+          if nm -u "$plugin" | grep -q camera_link; then
+            echo "::error::OBS plugin has undefined internal symbols:"
+            nm -u "$plugin" | grep camera_link
+            exit 1
+          fi
+          echo "Undefined libobs symbols (resolved by OBS at load):"
+          nm -u "$plugin" | grep -E '^_obs_|^_blog' || true
       - name: Release binary
         run: cargo build --release -p camera-link-app
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: camera-link-binary-${{ matrix.os }}
           path: |
             target/release/camera-link
             target/release/camera-link.exe
-          if-no-files-found: ignore
+          if-no-files-found: error
+          retention-days: 7

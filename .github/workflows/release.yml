@@ -1,11 +1,17 @@
 name: Release
 
-# Fully automated releases: bump the workspace version in Cargo.toml and
-# merge to main (or run this workflow manually). It builds the installers,
-# generates and verifies SHA256SUMS.txt, creates the v<version> tag and
-# publishes the GitHub release by itself. If that version is already
-# released, the publish job is skipped. The in-app update checker reads the
-# latest stable release and verifies downloads against SHA256SUMS.txt.
+# Fully automated releases (v7): bump the workspace version in Cargo.toml
+# and merge to main (or run this workflow manually). A cheap gate job
+# reads the version and checks whether that release already exists
+# BEFORE any platform build starts, so a workflow-only push no longer
+# builds every installer just to skip publishing. The publish job is
+# the only job with a write token; it creates the v<version> tag and
+# the GitHub release with exactly 11 assets + SHA256SUMS.txt (12 files),
+# which the in-app update checker verifies downloads against.
+#
+# macOS is ad-hoc signed only. There is no Apple Developer ID, no
+# signing secret and no notarization in this project, by decision:
+# Gatekeeper asks once on first open and the DMG carries instructions.
 on:
   push:
     branches: [main]
@@ -13,19 +19,83 @@ on:
       - "Cargo.toml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if this version is already released (publish still skips an existing release)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
+
+# One release run at a time per ref; never cancel a publish halfway.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  gate:
+    name: Version & existing-release gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      should_build: ${{ steps.existing.outputs.should_build }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read workspace version
+        id: version
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import sys
+          import tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["workspace"]["package"]["version"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              sys.exit(f"::error::Unexpected workspace version: {version!r}")
+          print(f"version={version}")
+          print(f"tag=v{version}")
+          PY
+      - name: Skip builds when this version is already released
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$FORCE" = "true" ]; then
+              echo "Release $TAG already exists; force=true, building anyway (publish will skip)."
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Release $TAG already exists, skipping all builds."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Release $TAG does not exist yet, building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Installer (${{ matrix.label }})
+    needs: gate
+    if: needs.gate.outputs.should_build == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - os: windows-2025
             label: windows-x64
             formats: nsis
             asset_glob: "target/release/*-setup.exe"
@@ -35,24 +105,27 @@ jobs:
             formats: nsis
             asset_glob: "target/release/*-setup.exe"
             asset_name: camera-link-windows-arm64-setup.exe
-          - os: macos-latest
+          - os: macos-15
             label: macos-arm64
             formats: app
-            asset_glob: "target/release/*.dmg"
+            asset_glob: "target/release/camera-link-macos-arm64.dmg"
             asset_name: camera-link-macos-arm64.dmg
           - os: macos-15-intel
             label: macos-x64
             formats: app
-            asset_glob: "target/release/*.dmg"
+            asset_glob: "target/release/camera-link-macos-x64.dmg"
             asset_name: camera-link-macos-x64.dmg
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             label: linux-x64
             formats: appimage,deb
             asset_glob: "target/release/*.AppImage"
             asset_name: camera-link-linux-x64.AppImage
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.label }}
       - name: Linux USB/GUI dependencies
         if: runner.os == 'Linux'
         run: |
@@ -63,16 +136,23 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p camera-link-app
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+        run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Prepare executable AppRun
         if: runner.os == 'Linux'
         run: |
+          # cargo-packager 0.11.8 rejects its cached AppRun when the mode
+          # is not executable (it caches it 0744); pre-seed it 0755.
           app_run="$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
           mkdir -p "$(dirname "$app_run")"
           curl -fL https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 -o "$app_run"
           chmod 0755 "$app_run"
+          test -x "$app_run"
+          [ "$(stat -c %a "$app_run")" = "755" ] || { echo "::error::AppRun mode is not 755"; exit 1; }
       - name: Package installer
         shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "1"
         run: |
           cargo packager --release --formats ${{ matrix.formats }} -p camera-link-app
       - name: Ad-hoc sign app and build DMG (macOS)
@@ -83,12 +163,21 @@ jobs:
           # cannot be notarized, so Gatekeeper still asks once on first
           # open. Signing keeps the bundle valid (arm64 requires a
           # signature to launch at all) and the DMG carries first-open
-          # instructions.
-          app=$(find target/release -maxdepth 2 -name '*.app' | head -1)
+          # instructions. Sign inside-out: nested code first, bundle last.
+          apps=$(find target/release -maxdepth 2 -name '*.app')
+          count=$(printf '%s\n' "$apps" | grep -c . || true)
+          [ "$count" = "1" ] || { echo "::error::Expected exactly one .app bundle, found $count: $apps"; exit 1; }
+          app=$apps
           echo "app bundle: $app"
-          test -n "$app"
-          codesign --force --deep --sign - "$app"
+          find "$app" -type f \( -name '*.dylib' -o -name '*.so' \) -exec codesign --force --sign - {} +
+          codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
+          # Gatekeeper rejection is expected for an ad-hoc signature; it
+          # is information, not a build failure.
+          spctl --assess --type execute -vv "$app" || echo "spctl rejected the ad-hoc signature (expected without Developer ID/notarization)"
+          # Remove any DMG cargo-packager produced so exactly one DMG,
+          # the one built here from the signed app, can be normalized.
+          rm -f target/release/*.dmg
           stage=$(mktemp -d)
           cp -R "$app" "$stage/"
           ln -s /Applications "$stage/Applications"
@@ -116,7 +205,7 @@ jobs:
               ;;
             windows-x64)
               gh release download --repo obsproject/obs-studio --pattern '*-Windows-x64.zip' --dir obs-dl
-              powershell -NoProfile -Command "Expand-Archive -Force -Path (Get-ChildItem obs-dl/*.zip | Select-Object -First 1).FullName -DestinationPath obs-dl/extracted" 
+              powershell -NoProfile -Command "Expand-Archive -Force -Path (Get-ChildItem obs-dl/*.zip | Select-Object -First 1).FullName -DestinationPath obs-dl/extracted"
               obs_dll=$(find obs-dl/extracted -name obs.dll | head -1)
               echo "obs.dll: $obs_dll"
               if [ -z "$obs_dll" ]; then
@@ -130,6 +219,7 @@ jobs:
               echo "dumpbin: $dumpbin"
               "$dumpbin" -exports "$obs_dll" | awk '$1 ~ /^[0-9]+$/ && $4 ~ /^[A-Za-z_]/ {print $4}' > obs-lib/exports.txt
               wc -l obs-lib/exports.txt
+              test -s obs-lib/exports.txt || { echo "::error::No exports parsed from obs.dll"; exit 1; }
               { echo EXPORTS; cat obs-lib/exports.txt; } > obs-lib/obs.def
               "$libtool" -def:obs-lib/obs.def -out:obs-lib/obs.lib -machine:x64
               OBS_LIB_DIR="$PWD/obs-lib" OBS_API_VER=31.0.0 cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
@@ -138,9 +228,6 @@ jobs:
             macos-arm64|macos-x64)
               # No libobs download: link with -undefined dynamic_lookup so
               # libobs symbols resolve from the OBS process at load time.
-              # The previous approach copied libobs out of the OBS DMG and
-              # failed silently behind continue-on-error, so no macOS
-              # plugin asset was ever published.
               if [ "${{ matrix.label }}" = "macos-arm64" ]; then
                 plugin_asset=camera-link-obs-macos-arm64.dylib
                 want_arch=arm64
@@ -150,9 +237,17 @@ jobs:
               fi
               RUSTFLAGS="-C link-arg=-Wl,-undefined,dynamic_lookup" OBS_API_VER=31.0.0 cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
               plugin=crates/obs-plugin/target/release/libcamera_link_obs.dylib
+              test -s "$plugin"
               file "$plugin"
               file "$plugin" | grep -q "$want_arch" || { echo "::error::OBS plugin arch mismatch, want $want_arch"; exit 1; }
-              nm -gU "$plugin" | grep -q obs_module_load || { echo "::error::obs_module_load not exported"; exit 1; }
+              for symbol in obs_module_load obs_module_unload obs_module_ver obs_module_name obs_module_description obs_module_set_pointer; do
+                nm -gU "$plugin" | grep -q " $symbol\$" || { echo "::error::OBS plugin does not export $symbol"; exit 1; }
+              done
+              if nm -u "$plugin" | grep -q camera_link; then
+                echo "::error::OBS plugin has undefined internal symbols:"
+                nm -u "$plugin" | grep camera_link
+                exit 1
+              fi
               cp "$plugin" "dist/$plugin_asset"
               codesign --force --sign - "dist/$plugin_asset"
               codesign --verify --strict "dist/$plugin_asset"
@@ -161,15 +256,26 @@ jobs:
               gh release download --repo obsproject/obs-studio --pattern '*-Windows-x64.zip' --dir obs-dl
               powershell -NoProfile -Command "Expand-Archive -Force -Path (Get-ChildItem obs-dl/*.zip | Select-Object -First 1).FullName -DestinationPath obs-dl/extracted"
               obs_dll=$(find obs-dl/extracted -name obs.dll | head -1)
+              echo "obs.dll: $obs_dll"
+              if [ -z "$obs_dll" ]; then
+                echo "::error::The OBS Windows x64 archive did not contain obs.dll"
+                exit 1
+              fi
               vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
               vs_path=$("$vswhere" -latest -products '*' -property installationPath | tr -d '\r')
               dumpbin=$(find "$vs_path" -name dumpbin.exe -path '*Hostarm64/arm64*' | head -1)
               libtool=$(dirname "$dumpbin")/lib.exe
               "$dumpbin" -exports "$obs_dll" | awk '$1 ~ /^[0-9]+$/ && $4 ~ /^[A-Za-z_]/ {print $4}' > obs-lib/exports.txt
+              wc -l obs-lib/exports.txt
+              test -s obs-lib/exports.txt || { echo "::error::No exports parsed from obs.dll"; exit 1; }
               { echo EXPORTS; cat obs-lib/exports.txt; } > obs-lib/obs.def
               "$libtool" -def:obs-lib/obs.def -out:obs-lib/obs.lib -machine:arm64
               OBS_LIB_DIR="$PWD/obs-lib" OBS_API_VER=31.0.0 cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
               cp crates/obs-plugin/target/release/camera_link_obs.dll dist/camera-link-obs-windows-arm64.dll
+              ;;
+            *)
+              echo "::error::Unknown matrix label: ${{ matrix.label }}"
+              exit 1
               ;;
           esac
           ls -la dist
@@ -177,46 +283,59 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          for file in ${{ matrix.asset_glob }}; do
-            cp "$file" "dist/${{ matrix.asset_name }}"
-          done
+          # Exactly one source file per asset: a glob matching zero or
+          # several files (e.g. a packager DMG next to the signed DMG)
+          # must fail here, never silently pick or overwrite one.
+          normalize() {
+            glob=$1
+            dest=$2
+            # shellcheck disable=SC2086
+            set -- $glob
+            if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+              echo "::error::Expected exactly one file matching $glob, found $#: $*"
+              exit 1
+            fi
+            cp "$1" "dist/$dest"
+            test -s "dist/$dest" || { echo "::error::Normalized asset is empty: dist/$dest"; exit 1; }
+            echo "dist/$dest <- $1"
+          }
+          normalize "${{ matrix.asset_glob }}" "${{ matrix.asset_name }}"
           if [ "${{ matrix.label }}" = "linux-x64" ]; then
-            for file in target/release/*.deb; do
-              cp "$file" "dist/camera-link-linux-x64.deb"
-            done
+            normalize "target/release/*.deb" "camera-link-linux-x64.deb"
           fi
           ls -la dist
       - name: Upload installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: camera-link-${{ matrix.label }}
           path: dist/*
           if-no-files-found: error
+          retention-days: 7
 
   publish:
     name: Publish release with SHA-256 sums
-    needs: build
-    runs-on: ubuntu-latest
+    needs: [gate, build]
+    if: needs.gate.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The only write token in the workflow.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.gate.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Read workspace version
-        id: version
-        run: |
-          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
-      - name: Skip when this version is already released
+      - name: Skip when this version was released meanwhile
         id: existing
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, skipping publish."
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Release ${{ steps.version.outputs.tag }} already exists, skipping."
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: steps.existing.outputs.exists != 'true'
         with:
           path: installers
@@ -226,20 +345,22 @@ jobs:
         working-directory: installers
         run: |
           ls -la
-          for asset in \
-            camera-link-windows-x64-setup.exe \
-            camera-link-windows-arm64-setup.exe \
-            camera-link-macos-arm64.dmg \
-            camera-link-macos-x64.dmg \
-            camera-link-linux-x64.AppImage \
-            camera-link-linux-x64.deb \
-            camera-link-obs-windows-x64.dll \
-            camera-link-obs-windows-arm64.dll \
-            camera-link-obs-macos-arm64.dylib \
-            camera-link-obs-macos-x64.dylib \
-            camera-link-obs-linux-x64.so; do
-            test -s "$asset" || { echo "::error::Missing release asset: $asset"; exit 1; }
+          expected="camera-link-windows-x64-setup.exe
+          camera-link-windows-arm64-setup.exe
+          camera-link-macos-arm64.dmg
+          camera-link-macos-x64.dmg
+          camera-link-linux-x64.AppImage
+          camera-link-linux-x64.deb
+          camera-link-obs-windows-x64.dll
+          camera-link-obs-windows-arm64.dll
+          camera-link-obs-macos-arm64.dylib
+          camera-link-obs-macos-x64.dylib
+          camera-link-obs-linux-x64.so"
+          for asset in $expected; do
+            test -s "$asset" || { echo "::error::Missing or empty release asset: $asset"; exit 1; }
           done
+          count=$(find . -maxdepth 1 -type f | wc -l)
+          [ "$count" = "11" ] || { echo "::error::Expected exactly 11 assets before checksums, found $count"; exit 1; }
       - name: Generate and verify SHA256SUMS.txt
         if: steps.existing.outputs.exists != 'true'
         working-directory: installers
@@ -247,11 +368,17 @@ jobs:
           sha256sum camera-link-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+          [ "$(wc -l < SHA256SUMS.txt)" = "11" ] || { echo "::error::SHA256SUMS.txt must list 11 assets"; exit 1; }
+          count=$(find . -maxdepth 1 -type f | wc -l)
+          [ "$count" = "12" ] || { echo "::error::Expected 11 assets + SHA256SUMS.txt, found $count files"; exit 1; }
+      - name: Create GitHub release
         if: steps.existing.outputs.exists != 'true'
-        with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: Camera Link ${{ steps.version.outputs.tag }}
-          files: installers/*
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+        run: |
+          gh release create "$TAG" installers/* \
+            --title "Camera Link $TAG" \
+            --target "$GITHUB_SHA" \
+            --generate-notes
+          gh release view "$TAG" --json tagName,assets \
+            --jq '"\(.tagName): \(.assets | length) assets"' 
+          count=$(gh release view "$TAG" --json assets --jq '.assets | length')
+          [ "$count" = "12" ] || { echo "::error::Published release has $count assets, expected 12"; exit 1; }
