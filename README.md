@@ -26,6 +26,19 @@ platform-tools automatically.
    automatically; for OBS, install the plugin from the **OBS** tab and add
    **Sources → + → Camera Link**.
 
+### First open on macOS
+
+Camera Link is ad-hoc signed but not notarized (notarization needs a paid
+Apple Developer ID), so macOS Gatekeeper blocks the first launch with
+"Apple cannot verify that Camera Link is free of malware". This is expected
+for an unnotarized app, not a sign the download is corrupt — every release
+asset is still verified against `SHA256SUMS.txt` by the in-app updater.
+To open it the first time: drag **Camera Link** to Applications, then either
+right-click it and choose **Open** (confirm **Open** in the dialog), or go to
+**System Settings → Privacy & Security** and click **Open Anyway** next to
+the Camera Link message. After that first approval it opens normally. The
+same applies to updates installed from a fresh DMG download.
+
 Keep the desktop app running while OBS uses the Camera Link source.
 Closing the window keeps Camera Link running in the system tray (the small
 icon near the clock/Wi-Fi) so the stream, OBS feed and audio continue in the

@@ -1569,19 +1569,21 @@ impl App {
     }
 }
 
+/// Release asset for this build's OS *and* architecture. The macOS and
+/// Windows assets used to be hardcoded to arm64/x64 respectively, so an
+/// Intel Mac build asked the release for the Apple Silicon plugin.
+fn obs_plugin_asset_for(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("windows", "aarch64") => "camera-link-obs-windows-arm64.dll",
+        ("windows", _) => "camera-link-obs-windows-x64.dll",
+        ("macos", "aarch64") => "camera-link-obs-macos-arm64.dylib",
+        ("macos", _) => "camera-link-obs-macos-x64.dylib",
+        _ => "camera-link-obs-linux-x64.so",
+    }
+}
+
 fn obs_plugin_asset() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "camera-link-obs-windows-x64.dll"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "camera-link-obs-macos-arm64.dylib"
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        "camera-link-obs-linux-x64.so"
-    }
+    obs_plugin_asset_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 fn obs_plugin_dir() -> Option<std::path::PathBuf> {
@@ -1612,6 +1614,47 @@ fn obs_plugin_dir() -> Option<std::path::PathBuf> {
             std::path::PathBuf::from(home).join(".config/obs-studio/plugins/camera-link/bin/64bit")
         })
     }
+}
+
+/// Writes the bundle Info.plist OBS needs to load the plugin, clears the
+/// quarantine flag the download may carry, and ad-hoc signs the bundle so
+/// Gatekeeper/library validation accept it. Without an Apple Developer ID
+/// this cannot be notarized; ad-hoc signing plus no quarantine is the best
+/// possible for a locally installed plugin.
+#[cfg(target_os = "macos")]
+fn finish_macos_plugin_bundle(macos_dir: &std::path::Path) -> Result<(), String> {
+    let contents = macos_dir
+        .parent()
+        .ok_or_else(|| "Invalid OBS plugin bundle path".to_string())?;
+    let plist = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+        "<plist version=\"1.0\">\n<dict>\n",
+        "<key>CFBundleExecutable</key><string>camera-link</string>\n",
+        "<key>CFBundleIdentifier</key><string>it.frafol.camera-link.obs</string>\n",
+        "<key>CFBundleName</key><string>camera-link</string>\n",
+        "<key>CFBundlePackageType</key><string>BNDL</string>\n",
+        "<key>CFBundleShortVersionString</key><string>",
+    );
+    let plist = format!(
+        "{plist}{}</string>\n</dict>\n</plist>\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    std::fs::write(contents.join("Info.plist"), plist).map_err(|e| e.to_string())?;
+    let bundle = contents
+        .parent()
+        .ok_or_else(|| "Invalid OBS plugin bundle path".to_string())?;
+    // Best effort: xattr/codesign ship with macOS, but a failure here must
+    // not undo an otherwise verified install.
+    let _ = std::process::Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(bundle)
+        .status();
+    let _ = std::process::Command::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(bundle)
+        .status();
+    Ok(())
 }
 
 fn download_and_install_obs_plugin(i18n: &i18n::I18n) -> Result<String, String> {
@@ -1678,9 +1721,16 @@ fn download_and_install_obs_plugin(i18n: &i18n::I18n) -> Result<String, String> 
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
     let target = dir.join("camera-link.dll");
-    #[cfg(not(target_os = "windows"))]
+    // OBS on macOS loads .plugin bundles: the executable inside
+    // Contents/MacOS must match CFBundleExecutable in Contents/Info.plist,
+    // so install as plain "camera-link", not the release asset name.
+    #[cfg(target_os = "macos")]
+    let target = dir.join("camera-link");
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let target = dir.join(asset);
     std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    finish_macos_plugin_bundle(&dir)?;
     Ok(i18n
         .t("OBS plugin installed and SHA-256 verified: {}. Restart OBS, then add Sources -> + -> Camera Link.")
         .replacen("{}", &target.display().to_string(), 1))
@@ -1715,5 +1765,34 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod obs_asset_tests {
+    use super::obs_plugin_asset_for;
+
+    #[test]
+    fn plugin_asset_matches_os_and_arch() {
+        assert_eq!(
+            obs_plugin_asset_for("macos", "aarch64"),
+            "camera-link-obs-macos-arm64.dylib"
+        );
+        assert_eq!(
+            obs_plugin_asset_for("macos", "x86_64"),
+            "camera-link-obs-macos-x64.dylib"
+        );
+        assert_eq!(
+            obs_plugin_asset_for("windows", "aarch64"),
+            "camera-link-obs-windows-arm64.dll"
+        );
+        assert_eq!(
+            obs_plugin_asset_for("windows", "x86_64"),
+            "camera-link-obs-windows-x64.dll"
+        );
+        assert_eq!(
+            obs_plugin_asset_for("linux", "x86_64"),
+            "camera-link-obs-linux-x64.so"
+        );
     }
 }
