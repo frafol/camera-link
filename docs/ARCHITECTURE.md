@@ -84,8 +84,9 @@ the phone; the OBS plugin is a thin receiver/decoder that outputs video via
 - A dedicated stream worker thread owns each session: OBS republishing
   first (shared `Arc` messages, encoding skipped with no OBS client),
   audio playback, and preview decode only while a preview surface is
-  visible. Preview conversion is integer math capped at 1920 px / 30 FPS
-  through a one-slot mailbox. The ADB event queue is bounded (90 packets);
+  visible. The preview uploads the Y/U/V planes to three
+  textures and converts them with a BT.709 shader (CPU conversion only as
+  a fallback), through a one-slot mailbox with reused buffers. The ADB event queue is bounded (90 packets);
   excess delta/audio frames drop and resync on the next keyframe instead
   of growing RAM and latency. Repaints are event-driven while streaming.
 - Closing the window hides to the system tray by default (Settings
@@ -104,3 +105,11 @@ the phone; the OBS plugin is a thin receiver/decoder that outputs video via
   a completed installer.
 - Preview, OBS, Updates, and Settings are separate views; the app adapts the
   connection cards to narrow windows.
+
+## Settings and local files
+
+- Settings are read once, kept in memory and saved atomically.
+- Downloaded platform-tools live in the user data directory and are only
+  installed after `adb version` succeeds.
+- All locales are built into the app; downloaded files override them.
+- Local audio queues at most 120 ms.
