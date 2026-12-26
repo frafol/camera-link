@@ -13,8 +13,8 @@ Watchdog Watchdog::createHeartbeat(
 {
     struct Heartbeat
     {
-        std::atomic<bool>   m_quit = false;
-        std::atomic<bool>   m_alive = true; // dummy
+        std::atomic<bool>   m_quit{false};
+        std::atomic<bool>   m_alive{true}; // dummy
         std::thread         m_thread;
         ~Heartbeat()
         {
@@ -49,8 +49,8 @@ Watchdog Watchdog::createMonitor(
 {
     struct Monitor
     {
-        std::atomic<bool>   m_quit = false;
-        std::atomic<bool>   m_alive = true;
+        std::atomic<bool>   m_quit{false};
+        std::atomic<bool>   m_alive{true};
         std::thread         m_thread;
         ~Monitor()
         {

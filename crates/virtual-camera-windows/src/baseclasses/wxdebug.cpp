@@ -11,6 +11,7 @@
 #define _WINDLL
 
 #include <streams.h>
+#include <new>
 #include <stdarg.h>
 #include <stdio.h>
 #include <dvdmedia.h>
@@ -1234,7 +1235,10 @@ CDisp::CDisp(IUnknown *pUnk)
     hr = pUnk->QueryInterface(IID_IPin, (void **)&pp);
     if(SUCCEEDED(hr))
     {
-        CDisp::CDisp(pp);
+        // Delegating-constructor call as a statement is not valid
+        // modern C++; reconstruct in place instead.
+        this->~CDisp();
+        new (this) CDisp(pp);
         pp->Release();
         return;
     }
