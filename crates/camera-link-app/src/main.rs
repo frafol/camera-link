@@ -11,9 +11,11 @@
 //! `SetAudioEnabled` to the phone on connect and on every change.
 
 mod audio;
+mod auto_connect;
 mod config;
 mod i18n;
 mod platform_tools;
+mod startup;
 mod stream;
 mod theme;
 mod tray;
@@ -27,7 +29,14 @@ use std::io::Read;
 use std::time::Duration;
 
 fn main() -> eframe::Result {
+    // `--minimized` is what the "open at startup, minimized" registration
+    // passes: start hidden in the system tray (see App::new; if the tray
+    // is unavailable the window is shown instead of becoming invisible).
+    let start_minimized = std::env::args().any(|arg| arg == "--minimized");
     link_core::log(concat!("app start v", env!("CARGO_PKG_VERSION")));
+    if start_minimized {
+        link_core::log("started with --minimized");
+    }
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         link_core::log(&format!("panic: {info}"));
@@ -36,7 +45,8 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Camera Link")
         .with_inner_size([1120.0, 780.0])
-        .with_min_inner_size([640.0, 500.0]);
+        .with_min_inner_size([640.0, 500.0])
+        .with_visible(!start_minimized);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icons/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -57,6 +67,7 @@ fn main() -> eframe::Result {
                 cc.egui_ctx.clone(),
                 native_window,
                 video,
+                start_minimized,
             )))
         }),
     );
@@ -186,12 +197,43 @@ struct App {
     wifi_host: String,
     wifi_port: String,
     wifi_code: String,
+    /// Remembered Wi-Fi hosts (host+port only, never the pairing code).
+    recent_wifi: Vec<config::RecentWifi>,
+    /// Host+port of the in-flight manual Wi-Fi attempt, remembered in
+    /// the recent list only once the phone actually connects.
+    pending_wifi: Option<(String, u16)>,
+    /// Ask egui to focus the pairing-code field next frame (after a
+    /// recent connection filled in host+port).
+    focus_wifi_code: bool,
+    /// Hint shown under the Wi-Fi buttons (saved / enter the code).
+    wifi_notice: Option<String>,
+    /// "Open at startup" mode (persisted, default off).
+    startup_mode: startup::StartupMode,
+    /// Last startup-registration failure, shown in Settings.
+    startup_error: Option<String>,
+    /// Silent ADB auto-connect while minimized/in tray (persisted,
+    /// default off).
+    auto_connect: bool,
+    /// Shared state with the auto-connect supervisor thread.
+    auto_shared: std::sync::Arc<auto_connect::AutoConnectShared>,
+    /// Started with `--minimized` but the tray is unavailable: show
+    /// the window on the first frame instead of staying invisible.
+    show_window_on_first_frame: bool,
     virtual_webcam: bool,
+    /// Result of the Windows "Remove virtual webcam" action, shown
+    /// under the toggle until the next toggle change.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    vcam_remove_status: Option<String>,
     ctx: egui::Context,
 }
 
 impl App {
-    fn new(ctx: egui::Context, native_window: Option<usize>, video: video::Video) -> Self {
+    fn new(
+        ctx: egui::Context,
+        native_window: Option<usize>,
+        video: video::Video,
+        start_minimized: bool,
+    ) -> Self {
         let i18n = i18n::I18n::new();
         let hidden_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tray = match tray::Tray::new(
@@ -208,6 +250,36 @@ impl App {
                 None
             }
         };
+        // `--minimized`: start hidden in the tray, reusing the same
+        // hidden state as close-to-tray. Without a tray there would be
+        // no way back, so the window is shown instead.
+        let hidden = start_minimized && tray.is_some();
+        if hidden {
+            hidden_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            link_core::log("starting hidden in the system tray");
+        }
+        let obs = stream::spawn_obs_republisher();
+        let quality =
+            stream::StreamQuality::from_config(config::get_string("stream_quality").as_deref());
+        let virtual_webcam = config::get_bool("virtual_webcam", false);
+        let auto_connect = config::get_bool("auto_connect", false);
+        let auto_settings = auto_connect::AutoSettings {
+            audio_enabled: true,
+            quality,
+            virtual_webcam,
+        };
+        let auto_shared = auto_connect::AutoConnectShared::new(auto_connect, auto_settings);
+        // Mirror the initial background state before the first frame:
+        // a window that starts hidden may not run update() for a long
+        // time, and auto-connect must still work from autostart.
+        auto_shared.mirror_ui(hidden, false, auto_settings);
+        auto_connect::spawn_supervisor(
+            std::sync::Arc::clone(&auto_shared),
+            ctx.clone(),
+            obs.clone(),
+            video.wants_planes(),
+            video.pool(),
+        );
         Self {
             section: Section::Devices,
             phase: Phase::Idle,
@@ -226,16 +298,26 @@ impl App {
             update_rx: None,
             update_download_rx: None,
             verified_installer: None,
-            obs: stream::spawn_obs_republisher(),
+            obs,
             update_error: None,
             tray_labels_generation: i18n.generation,
-            quality: stream::StreamQuality::from_config(
-                config::get_string("stream_quality").as_deref(),
-            ),
+            quality,
             wifi_host: config::get_string("wifi_host").unwrap_or_default(),
             wifi_port: config::get_string("wifi_port").unwrap_or_else(|| "8765".into()),
             wifi_code: String::new(),
-            virtual_webcam: config::get_bool("virtual_webcam", false),
+            recent_wifi: config::recent_wifi(),
+            pending_wifi: None,
+            focus_wifi_code: false,
+            wifi_notice: None,
+            startup_mode: startup::StartupMode::from_config(
+                config::get_string("open_at_startup").as_deref(),
+            ),
+            startup_error: None,
+            auto_connect,
+            auto_shared,
+            show_window_on_first_frame: start_minimized && !hidden,
+            virtual_webcam,
+            vcam_remove_status: None,
             i18n,
             obs_status: None,
             obs_rx: None,
@@ -246,7 +328,7 @@ impl App {
             video_window_open: false,
             tray,
             keep_in_tray: config::keep_in_tray(),
-            hidden: false,
+            hidden,
             hidden_flag,
             preview_visible_sent: false,
             ctx,
@@ -260,9 +342,12 @@ impl App {
             || self.connect_rx.is_some()
             || self.phase == Phase::Connecting
             || self.phase == Phase::Streaming
+            || self.auto_shared.attempt_in_progress()
+            || self.auto_shared.has_pending_session()
         {
             return;
         }
+        self.pending_wifi = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.adb_rx = Some(rx);
         let i18n = self.i18n.snapshot();
@@ -282,6 +367,8 @@ impl App {
         if self.connect_rx.is_some()
             || self.phase == Phase::Connecting
             || self.phase == Phase::Streaming
+            || self.auto_shared.attempt_in_progress()
+            || self.auto_shared.has_pending_session()
         {
             return;
         }
@@ -301,6 +388,8 @@ impl App {
         if self.connect_rx.is_some()
             || self.phase == Phase::Connecting
             || self.phase == Phase::Streaming
+            || self.auto_shared.attempt_in_progress()
+            || self.auto_shared.has_pending_session()
         {
             return;
         }
@@ -317,6 +406,11 @@ impl App {
         }
         config::set("wifi_host", self.wifi_host.trim().into());
         config::set("wifi_port", self.wifi_port.trim().into());
+        // Remembered in the recent list only once this manual connect
+        // actually succeeds (see the Connected event); host+port only,
+        // the pairing code is never saved.
+        self.pending_wifi = Some((self.wifi_host.trim().to_string(), port));
+        self.wifi_notice = None;
         self.error = None;
         self.phase = Phase::Connecting;
         self.status = self.i18n.t("Connecting through Wi-Fi...").into();
@@ -353,11 +447,39 @@ impl App {
                 .color(theme::ON_SURFACE_VARIANT),
             );
             // Honest per-platform status (Linux v4l2loopback setup,
-            // Windows filter registration, macOS OBS fallback).
+            // Windows DirectShow registration, macOS OBS fallback).
+            // The Windows text is an i18n key; other platforms fall
+            // back to their English text.
             ui.label(
-                egui::RichText::new(virtual_webcam::VirtualWebcam::platform_status())
-                    .color(theme::ON_SURFACE_VARIANT),
+                egui::RichText::new(
+                    self.i18n
+                        .t(virtual_webcam::VirtualWebcam::platform_status()),
+                )
+                .color(theme::ON_SURFACE_VARIANT),
             );
+        }
+        // Windows registration persists while the toggle is off (the
+        // device stays listed), so removal is offered either way.
+        #[cfg(target_os = "windows")]
+        {
+            if ui.button(self.i18n.t("Remove virtual webcam")).clicked() {
+                if self.virtual_webcam {
+                    self.set_virtual_webcam(false);
+                }
+                self.vcam_remove_status = Some(match virtual_webcam::unregister() {
+                    Ok(()) => self
+                        .i18n
+                        .t("Virtual webcam removed. Other apps will no longer list Camera Link.")
+                        .into(),
+                    Err(error) => self
+                        .i18n
+                        .t("Could not remove the virtual webcam: {}")
+                        .replacen("{}", &error, 1),
+                });
+            }
+            if let Some(status) = &self.vcam_remove_status {
+                ui.label(egui::RichText::new(status).color(theme::ON_SURFACE_VARIANT));
+            }
         }
     }
 
@@ -387,6 +509,9 @@ impl App {
                 Ok(Ok(session)) => {
                     self.connect_rx = None;
                     self.preview_visible_sent = false;
+                    self.auto_shared
+                        .session_ended_flag()
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                     let handle = stream::spawn(
                         session,
                         &self.obs,
@@ -395,6 +520,7 @@ impl App {
                         self.ctx.clone(),
                         self.video.wants_planes(),
                         self.video.pool(),
+                        self.auto_shared.session_ended_flag(),
                     );
                     if self.virtual_webcam {
                         handle.set_virtual_webcam(true);
@@ -434,6 +560,7 @@ impl App {
         // Dropping the handle stops the worker and the ADB session.
         self.stream = None;
         self.transport = None;
+        self.pending_wifi = None;
         self.phase = Phase::Idle;
         self.video.clear();
         self.stats = stream::Stats::default();
@@ -451,6 +578,131 @@ impl App {
     /// Drains worker events (status, stats, audio errors) and uploads
     /// the newest preview frame. All heavy per-frame work happens on
     /// the worker thread; this only moves finished results.
+    /// Handles one stream-worker event. Returns true when the session
+    /// was torn down (disconnect/error) and no further events from it
+    /// should be processed. Shared by the live poll and by replaying
+    /// the buffered events of an auto-connected session on adoption.
+    fn handle_ui_event(&mut self, event: stream::UiEvent) -> bool {
+        match event {
+            stream::UiEvent::Connected { kind, device_name } => {
+                self.transport = Some(kind);
+                self.device_name = device_name;
+                self.phase = Phase::Streaming;
+                self.section = Section::Preview;
+                self.error = None;
+                self.status = self
+                    .i18n
+                    .t("Connected. Start LIVE on the phone if the picture is black.")
+                    .into();
+                // A manual Wi-Fi connect that succeeded joins the
+                // recent list (host+port only, never the code).
+                if kind == TransportKind::Wifi {
+                    if let Some((host, port)) = self.pending_wifi.take() {
+                        self.recent_wifi = config::remember_wifi(&host, port);
+                    }
+                } else {
+                    self.pending_wifi = None;
+                }
+                false
+            }
+            stream::UiEvent::Disconnected(reason) => {
+                self.reset_session(reason.clone(), Some(reason));
+                true
+            }
+            stream::UiEvent::Error(error) => {
+                self.reset_session(
+                    self.i18n
+                        .t("Connection failed. Check the phone prompt and USB cable, then retry.")
+                        .into(),
+                    Some(error),
+                );
+                true
+            }
+            stream::UiEvent::Stats(stats) => {
+                self.stats = stats;
+                false
+            }
+            stream::UiEvent::AudioError(error) => {
+                self.audio_error = error;
+                false
+            }
+        }
+    }
+
+    /// Adopts a session the auto-connect supervisor established while
+    /// the window was minimized/hidden. Its buffered events replay
+    /// through the same handler as a manual connect, so phase, status
+    /// and section end up exactly as if the user had connected.
+    fn poll_auto_connect(&mut self) {
+        if !self.auto_shared.has_pending_session() {
+            return;
+        }
+        if self.phase != Phase::Idle && !self.auto_shared.session_ended() {
+            // A live/manual session already exists (race): the
+            // duplicate background session is dropped, never shown.
+            if let Some(duplicate) = self.auto_shared.take_pending_session() {
+                drop(duplicate);
+                link_core::log("auto-connect: dropped duplicate background session");
+            }
+            return;
+        }
+        let Some(pending) = self.auto_shared.take_pending_session() else {
+            return;
+        };
+        // Replace any dead session that was never cleaned up because
+        // the UI loop stalled while hidden.
+        self.stream = None;
+        self.transport = None;
+        self.pending_wifi = None;
+        self.video.clear();
+        self.stats = stream::Stats::default();
+        self.audio_error = None;
+        self.preview_visible_sent = false;
+        self.error = None;
+        if let Ok(mut republisher) = self.obs.republisher.lock() {
+            republisher.reset();
+        }
+        self.phase = Phase::Connecting;
+        self.stream = Some(pending.handle);
+        for event in pending.buffered {
+            if self.handle_ui_event(event) {
+                break;
+            }
+        }
+    }
+
+    /// Explicit "Save connection" for the Wi-Fi form: remembers the
+    /// typed host+port without connecting. The pairing code field is
+    /// not read here at all.
+    fn save_current_wifi(&mut self) {
+        let port: u16 = match self.wifi_port.trim().parse() {
+            Ok(port) if port >= 1024 => port,
+            _ => {
+                self.error = Some(
+                    self.i18n
+                        .t("Could not save this connection. Check the IP address and port.")
+                        .into(),
+                );
+                return;
+            }
+        };
+        if wifi::validate_host(&self.wifi_host).is_err() {
+            self.error = Some(
+                self.i18n
+                    .t("Could not save this connection. Check the IP address and port.")
+                    .into(),
+            );
+            return;
+        }
+        self.recent_wifi = config::remember_wifi(self.wifi_host.trim(), port);
+        self.error = None;
+        self.wifi_notice = Some(
+            self.i18n
+                .t("Only the IP address and port are saved, never the pairing code.")
+                .into(),
+        );
+    }
+
     fn poll_session(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
         if let Some(stream) = &self.stream {
@@ -459,32 +711,8 @@ impl App {
             }
         }
         for event in events {
-            match event {
-                stream::UiEvent::Connected { kind, device_name } => {
-                    self.transport = Some(kind);
-                    self.device_name = device_name;
-                    self.phase = Phase::Streaming;
-                    self.section = Section::Preview;
-                    self.status = self
-                        .i18n
-                        .t("Connected. Start LIVE on the phone if the picture is black.")
-                        .into();
-                }
-                stream::UiEvent::Disconnected(reason) => {
-                    self.reset_session(reason.clone(), Some(reason));
-                    return;
-                }
-                stream::UiEvent::Error(error) => {
-                    self.reset_session(
-                        self.i18n
-                            .t("Connection failed. Check the phone prompt and USB cable, then retry.")
-                            .into(),
-                        Some(error),
-                    );
-                    return;
-                }
-                stream::UiEvent::Stats(stats) => self.stats = stats,
-                stream::UiEvent::AudioError(error) => self.audio_error = error,
+            if self.handle_ui_event(event) {
+                return;
             }
         }
         if let Some(stream) = &self.stream {
@@ -653,13 +881,36 @@ impl eframe::App for App {
                 arm_exit_watchdog();
             }
         }
+        if self.show_window_on_first_frame {
+            // `--minimized` without a tray: never stay invisible.
+            self.show_window_on_first_frame = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         self.i18n.poll();
         self.poll_obs_plugin();
         self.poll_connect();
         self.poll_adb_download();
+        self.poll_auto_connect();
         self.check_update();
         self.poll_update();
         self.poll_session(ctx);
+        // Mirror UI state for the auto-connect supervisor: background
+        // means hidden in the tray or minimized; busy means a session
+        // exists or a manual connect is in flight.
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.auto_shared.mirror_ui(
+            self.hidden || minimized,
+            self.phase != Phase::Idle
+                || self.adb_rx.is_some()
+                || self.connect_rx.is_some()
+                || self.stream.is_some(),
+            auto_connect::AutoSettings {
+                audio_enabled: self.audio_enabled,
+                quality: self.quality,
+                virtual_webcam: self.virtual_webcam,
+            },
+        );
         // Repaint policy: preview frames and worker events wake the UI
         // themselves (request_repaint from the worker), so no continuous
         // repaint while streaming. Connecting animates; idle and hidden
@@ -1162,6 +1413,92 @@ impl App {
                             ),
                         );
                     }
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(self.i18n.t("Open at startup")).size(16.5));
+                        let current = match self.startup_mode {
+                            startup::StartupMode::Off => "Off",
+                            startup::StartupMode::Normal => "Normal",
+                            startup::StartupMode::Minimized => "Minimized to tray",
+                        };
+                        egui::ComboBox::from_id_salt("open-at-startup")
+                            .selected_text(egui::RichText::new(self.i18n.t(current)).size(16.5))
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for (mode, label) in [
+                                    (startup::StartupMode::Off, "Off"),
+                                    (startup::StartupMode::Normal, "Normal"),
+                                    (startup::StartupMode::Minimized, "Minimized to tray"),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            self.startup_mode == mode,
+                                            egui::RichText::new(self.i18n.t(label)).size(16.5),
+                                        )
+                                        .clicked()
+                                        && self.startup_mode != mode
+                                    {
+                                        // Register first (with read-back
+                                        // verification); persist only on
+                                        // success, otherwise keep the old
+                                        // selection and show the error.
+                                        match startup::apply(mode) {
+                                            Ok(()) => {
+                                                self.startup_mode = mode;
+                                                self.startup_error = None;
+                                                config::set(
+                                                    "open_at_startup",
+                                                    serde_json::Value::String(
+                                                        mode.as_config().to_string(),
+                                                    ),
+                                                );
+                                            }
+                                            Err(error) => {
+                                                self.startup_error = Some(
+                                                    self.i18n
+                                                        .t("Could not update the startup setting: {}")
+                                                        .replacen("{}", &error, 1),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                    ui.label(
+                        egui::RichText::new(self.i18n.t(
+                            "Start Camera Link automatically when you sign in. Minimized starts hidden in the system tray; if the tray is unavailable the window is shown.",
+                        ))
+                        .color(theme::ON_SURFACE_VARIANT)
+                        .size(15.0),
+                    );
+                    if let Some(error) = &self.startup_error {
+                        ui.add_space(6.0);
+                        ui.colored_label(theme::ERROR, error);
+                    }
+                    ui.add_space(14.0);
+                    let mut auto_connect = self.auto_connect;
+                    if ui
+                        .checkbox(
+                            &mut auto_connect,
+                            egui::RichText::new(
+                                self.i18n.t("Auto-connect via ADB in the background"),
+                            )
+                            .size(16.5),
+                        )
+                        .changed()
+                    {
+                        self.auto_connect = auto_connect;
+                        config::set("auto_connect", auto_connect.into());
+                        self.auto_shared.set_enabled(auto_connect);
+                    }
+                    ui.label(
+                        egui::RichText::new(self.i18n.t(
+                            "While the window is minimized or hidden in the tray and no phone is connected, Camera Link silently tries to connect via ADB every 15 seconds. Failures are not shown.",
+                        ))
+                        .color(theme::ON_SURFACE_VARIANT)
+                        .size(15.0),
+                    );
                 });
                 return;
             }
@@ -1588,16 +1925,73 @@ impl App {
                 ui.label(self.i18n.t("Port"));
                 ui.add(egui::TextEdit::singleline(&mut self.wifi_port).desired_width(70.0));
                 ui.label(self.i18n.t("Pairing code"));
-                ui.add(egui::TextEdit::singleline(&mut self.wifi_code).desired_width(90.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.wifi_code)
+                        .id(egui::Id::new("wifi-pairing-code"))
+                        .desired_width(90.0),
+                );
             });
-            if ui
-                .add_enabled(
-                    self.phase != Phase::Connecting && self.phase != Phase::Streaming,
-                    egui::Button::new(self.i18n.t("Connect via Wi-Fi")),
-                )
-                .clicked()
-            {
-                self.connect_wifi();
+            if self.focus_wifi_code {
+                self.focus_wifi_code = false;
+                ui.memory_mut(|memory| {
+                    memory.request_focus(egui::Id::new("wifi-pairing-code"));
+                });
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        self.phase != Phase::Connecting && self.phase != Phase::Streaming,
+                        egui::Button::new(self.i18n.t("Connect via Wi-Fi")),
+                    )
+                    .clicked()
+                {
+                    self.connect_wifi();
+                }
+                if ui.button(self.i18n.t("Save connection")).clicked() {
+                    self.save_current_wifi();
+                }
+            });
+            if let Some(notice) = &self.wifi_notice {
+                ui.label(egui::RichText::new(notice).color(theme::ON_SURFACE_VARIANT));
+            }
+            if !self.recent_wifi.is_empty() {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(self.i18n.t("Recent Wi-Fi connections")).strong());
+                // Clone: rows mutate self (fill/delete) while iterating.
+                let recent = self.recent_wifi.clone();
+                for entry in &recent {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(format!("{}:{}", entry.host, entry.port))
+                            .clicked()
+                        {
+                            // Fill host+port only; the pairing code
+                            // changes every session, so it is cleared
+                            // and focused for the user to type.
+                            self.wifi_host = entry.host.clone();
+                            self.wifi_port = entry.port.to_string();
+                            self.wifi_code.clear();
+                            self.focus_wifi_code = true;
+                            self.error = None;
+                            self.wifi_notice = Some(
+                                self.i18n
+                                    .t("Enter the pairing code shown on the phone, then connect.")
+                                    .into(),
+                            );
+                        }
+                        if ui.button(self.i18n.t("Remove")).clicked() {
+                            self.recent_wifi = config::forget_wifi(&entry.host, entry.port);
+                        }
+                    });
+                }
+                ui.label(
+                    egui::RichText::new(
+                        self.i18n
+                            .t("Only the IP address and port are saved, never the pairing code."),
+                    )
+                    .color(theme::ON_SURFACE_VARIANT)
+                    .small(),
+                );
             }
             self.virtual_webcam_toggle(ui);
         });

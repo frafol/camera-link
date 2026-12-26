@@ -207,6 +207,7 @@ impl Drop for StreamHandle {
 
 /// Shared OBS republisher state, created once at startup (the listening
 /// socket outlives individual phone sessions).
+#[derive(Clone)]
 pub struct ObsHandles {
     pub republisher: Arc<Mutex<ObsRepublisher>>,
     pub keyframe_requested: Arc<AtomicBool>,
@@ -273,6 +274,7 @@ enum PreviewMsg {
 /// decoder resyncs on a keyframe instead.
 const PREVIEW_QUEUE_CAPACITY: usize = 10;
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     session: LinkSession,
     obs: &ObsHandles,
@@ -281,6 +283,7 @@ pub fn spawn(
     ctx: egui::Context,
     planes: bool,
     pool: FramePool,
+    session_ended: Arc<AtomicBool>,
 ) -> StreamHandle {
     let control = session.control.clone();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
@@ -336,6 +339,7 @@ pub fn spawn(
         preview_dropped,
         preview_stats,
         stats: Stats::default(),
+        session_ended,
         format: None,
         last_bitrate_sent: None,
         keyframes: KeyframeThrottle::new(),
@@ -372,6 +376,10 @@ struct Worker {
     preview_dropped: Arc<AtomicU64>,
     preview_stats: Arc<Mutex<PreviewStats>>,
     stats: Stats,
+    /// Set when this session ends (disconnect/error/stop), so the
+    /// auto-connect supervisor can retry even while the UI loop is
+    /// stalled with the window hidden in the tray.
+    session_ended: Arc<AtomicBool>,
     /// Last announced format (width, height, fps).
     format: Option<(u32, u32, u8)>,
     last_bitrate_sent: Option<u32>,
@@ -408,7 +416,10 @@ impl Worker {
                         self.quality = quality;
                         self.send_bitrate_for_format();
                     }
-                    Ok(Command::Stop) => return,
+                    Ok(Command::Stop) => {
+                        self.session_ended.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                 }
@@ -500,6 +511,9 @@ impl Worker {
     }
 
     fn send_ui(&self, event: UiEvent) {
+        if matches!(event, UiEvent::Disconnected(_) | UiEvent::Error(_)) {
+            self.session_ended.store(true, Ordering::Relaxed);
+        }
         let _ = self.ui_tx.send(event);
         self.ctx.request_repaint();
     }
