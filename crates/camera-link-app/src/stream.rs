@@ -22,6 +22,7 @@
 //! stream capped by the 30 FPS preview conversion read as ~33 FPS.
 
 use crate::audio::AudioPlayer;
+use crate::virtual_webcam::VirtualWebcam;
 use link_core::{LinkEvent, LinkSession, TransportKind};
 use link_protocol::{encode_message, Packet};
 use openh264::decoder::Decoder;
@@ -156,6 +157,7 @@ pub enum UiEvent {
 
 enum Command {
     SetPreviewVisible(bool),
+    SetVirtualWebcam(bool),
     SetAudioEnabled(bool),
     SetQuality(StreamQuality),
     Stop,
@@ -174,6 +176,10 @@ pub struct StreamHandle {
 impl StreamHandle {
     pub fn set_preview_visible(&self, visible: bool) {
         let _ = self.commands.send(Command::SetPreviewVisible(visible));
+    }
+
+    pub fn set_virtual_webcam(&self, enabled: bool) {
+        let _ = self.commands.send(Command::SetVirtualWebcam(enabled));
     }
 
     pub fn set_audio_enabled(&self, enabled: bool) {
@@ -259,6 +265,7 @@ enum PreviewMsg {
         data: Vec<u8>,
     },
     SetVisible(bool),
+    SetVirtualWebcam(bool),
 }
 
 /// Frames waiting for the preview decoder. Small on purpose: a deep
@@ -295,6 +302,7 @@ pub fn spawn(
         stats: Arc::clone(&preview_stats),
         ctx: ctx.clone(),
         visible: false,
+        vcam: VirtualWebcam::new(),
         decoder: None,
         sps_pps: Vec::new(),
         annexb: Vec::new(),
@@ -322,6 +330,7 @@ pub fn spawn(
         audio_enabled,
         quality,
         preview_visible: false,
+        vcam_enabled: false,
         preview_tx,
         preview_gap,
         preview_dropped,
@@ -357,6 +366,7 @@ struct Worker {
     audio_enabled: bool,
     quality: StreamQuality,
     preview_visible: bool,
+    vcam_enabled: bool,
     preview_tx: std::sync::mpsc::SyncSender<PreviewMsg>,
     preview_gap: Arc<AtomicBool>,
     preview_dropped: Arc<AtomicU64>,
@@ -385,6 +395,10 @@ impl Worker {
                         self.preview_visible = visible;
                         // Ordered with the frames that follow it.
                         let _ = self.preview_tx.send(PreviewMsg::SetVisible(visible));
+                    }
+                    Ok(Command::SetVirtualWebcam(enabled)) => {
+                        self.vcam_enabled = enabled;
+                        let _ = self.preview_tx.send(PreviewMsg::SetVirtualWebcam(enabled));
                     }
                     Ok(Command::SetAudioEnabled(enabled)) => {
                         self.audio_enabled = enabled;
@@ -559,8 +573,8 @@ impl Worker {
                 if self.stats.frames_received == 1 {
                     link_core::log(&format!("first frame: key={key} bytes={}", data.len()));
                 }
-                if !self.preview_visible {
-                    return; // OBS-only / hidden: no preview decode at all.
+                if !self.preview_visible && !self.vcam_enabled {
+                    return; // OBS-only / hidden: no decode at all.
                 }
                 // Never block forwarding on the decoder: a full preview
                 // queue drops this frame for the preview only, marks the
@@ -605,6 +619,7 @@ struct PreviewDecoder {
     stats: Arc<Mutex<PreviewStats>>,
     ctx: egui::Context,
     visible: bool,
+    vcam: VirtualWebcam,
     decoder: Option<Decoder>,
     sps_pps: Vec<u8>,
     /// Reused Annex B buffer (SPS/PPS + access unit) for the decoder.
@@ -672,6 +687,14 @@ impl PreviewDecoder {
                     }
                     self.visible = visible;
                 }
+                PreviewMsg::SetVirtualWebcam(enabled) => {
+                    if enabled && !self.vcam.enabled() {
+                        self.awaiting_keyframe = true;
+                        self.keyframes.acquire_forced();
+                        let _ = self.control.send(Packet::RequestKeyframe);
+                    }
+                    self.vcam.set_enabled(enabled);
+                }
                 PreviewMsg::Frame { key, pts_us, data } => self.on_frame(key, pts_us, &data),
             }
         }
@@ -691,7 +714,7 @@ impl PreviewDecoder {
     }
 
     fn on_frame(&mut self, key: bool, pts_us: i64, data: &[u8]) {
-        if !self.visible {
+        if !self.visible && !self.vcam.enabled() {
             return;
         }
         // A forwarder-side drop broke the reference chain.
@@ -747,7 +770,15 @@ impl PreviewDecoder {
                 if let Ok(mut stats) = self.stats.lock() {
                     stats.frames_decoded += 1;
                 }
-                self.convert_preview(yuv);
+                if self.vcam.enabled() {
+                    let (w, h) = yuv.dimensions();
+                    let (ys, us, vs) = yuv.strides();
+                    self.vcam
+                        .write_i420(w, h, yuv.y(), ys, yuv.u(), us, yuv.v(), vs);
+                }
+                if self.visible {
+                    self.convert_preview(yuv);
+                }
             }
             Ok(None) => {}
             Err(error) => {
