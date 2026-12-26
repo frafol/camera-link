@@ -403,8 +403,6 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
         // Classes are pre-C++17 code and upstream builds them with
         // the compiler default standard and conformance off.
         .flag("/EHsc")
-        .flag("/sdl")
-        .flag("/utf-8")
         .define("WIN32", None)
         .define("_WINDOWS", None)
         .define("_USRDLL", None)
