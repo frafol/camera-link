@@ -467,6 +467,9 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     // the DirectShow, COM, multimedia-timer and registry calls;
     // kernel32/shell32 are the remaining upstream defaults. The CRT
     // import library is recorded in the objects by cc's /MD or /MDd.
+    // The full upstream softcam AdditionalDependencies list plus
+    // strmiids: the Base Classes reference comdlg32/winspool/odbc32
+    // entry points even though this filter never calls them.
     cmd.args([
         "strmiids.lib",
         "winmm.lib",
@@ -478,6 +481,10 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
         "gdi32.lib",
         "kernel32.lib",
         "shell32.lib",
+        "winspool.lib",
+        "comdlg32.lib",
+        "odbc32.lib",
+        "odbccp32.lib",
     ]);
 
     let output = cmd
