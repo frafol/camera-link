@@ -517,11 +517,7 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        let detail: Vec<&str> = stdout
-            .lines()
-            .chain(stderr.lines())
-            .take(20)
-            .collect();
+        let detail: Vec<&str> = stdout.lines().chain(stderr.lines()).take(20).collect();
         panic!(
             "linking camera_link_vcam.dll failed ({})\n::error::vcam link: {}",
             output.status,
