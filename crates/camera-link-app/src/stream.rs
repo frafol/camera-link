@@ -30,11 +30,32 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// One converted preview frame ready for texture upload.
+/// One preview frame ready for upload. `data` holds tightly packed Y, U and
+/// V planes for the GPU renderer, or RGB for the CPU fallback.
 pub struct PreviewFrame {
     pub width: usize,
     pub height: usize,
-    pub rgb: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+/// Buffers handed back after upload, so steady streaming never allocates.
+pub type FramePool = Arc<Mutex<Vec<Vec<u8>>>>;
+
+const POOL_SIZE: usize = 3;
+
+pub fn recycle(pool: &FramePool, frame: PreviewFrame) {
+    if let Ok(mut pool) = pool.lock() {
+        if pool.len() < POOL_SIZE {
+            pool.push(frame.data);
+        }
+    }
+}
+
+/// Appends a `width` x `height` plane to `out`, dropping the row padding.
+fn pack_plane(out: &mut Vec<u8>, plane: &[u8], stride: usize, width: usize, height: usize) {
+    for row in plane.chunks(stride).take(height) {
+        out.extend_from_slice(&row[..width]);
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -251,6 +272,8 @@ pub fn spawn(
     audio_enabled: bool,
     quality: StreamQuality,
     ctx: egui::Context,
+    planes: bool,
+    pool: FramePool,
 ) -> StreamHandle {
     let control = session.control.clone();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
@@ -275,7 +298,8 @@ pub fn spawn(
         decoder: None,
         sps_pps: Vec::new(),
         annexb: Vec::new(),
-        rgb_buf: Vec::new(),
+        planes,
+        pool,
         awaiting_keyframe: true,
         stream_fps: 0,
         last_convert: Instant::now() - Duration::from_secs(1),
@@ -585,7 +609,9 @@ struct PreviewDecoder {
     sps_pps: Vec<u8>,
     /// Reused Annex B buffer (SPS/PPS + access unit) for the decoder.
     annexb: Vec<u8>,
-    rgb_buf: Vec<u8>,
+    /// Emit YUV planes (GPU renderer) instead of converting to RGB.
+    planes: bool,
+    pool: FramePool,
     /// Preview decode is paused until the next keyframe (preview was
     /// hidden, or frames were dropped): deltas cannot be decoded alone.
     awaiting_keyframe: bool,
@@ -759,47 +785,29 @@ impl PreviewDecoder {
         }
         self.last_convert = Instant::now();
         let (width, height) = yuv.dimensions();
-        // Cap the preview width: the window is at most ~1120 px wide.
-        // 60 FPS streams cap lower (1280) because every converted frame
-        // is also a full RGB texture upload on the UI thread; at 30 FPS
-        // and below 1920 keeps fullscreen sharp.
-        let cap = if self.stream_fps > 30 { 1280 } else { 1920 };
-        let step = (width.div_ceil(cap)).max(1);
-        let (out_w, out_h) = (width / step, height / step);
-        let (ys, us, vs) = yuv.strides();
-        let (yp, up, vp) = (yuv.y(), yuv.u(), yuv.v());
-        self.rgb_buf.resize(out_w * out_h * 3, 0);
-        let rgb = &mut self.rgb_buf;
-        for oy in 0..out_h {
-            let y = oy * step;
-            let out = &mut rgb[oy * out_w * 3..(oy + 1) * out_w * 3];
-            for ox in 0..out_w {
-                let x = ox * step;
-                // Box-average the luma block instead of picking one
-                // pixel: nearest-neighbour downscaling of 4K aliased
-                // into visible grain. Chroma is already subsampled, so
-                // its centre sample is enough.
-                let mut luma = 0u32;
-                for dy in 0..step {
-                    let row = &yp[(y + dy) * ys + x..(y + dy) * ys + x + step];
-                    luma += row.iter().map(|&p| u32::from(p)).sum::<u32>();
-                }
-                let yy = (luma / (step * step) as u32) as i32;
-                let cx = (x + step / 2) / 2;
-                let cy = (y + step / 2) / 2;
-                let uu = i32::from(up[cy * us + cx]) - 128;
-                let vv = i32::from(vp[cy * vs + cx]) - 128;
-                let (r, g, b) = yuv_to_rgb(yy, uu, vv);
-                let i = ox * 3;
-                out[i] = r;
-                out[i + 1] = g;
-                out[i + 2] = b;
-            }
-        }
+        let mut data = self
+            .pool
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_default();
+        let (out_w, out_h) = if self.planes {
+            // Full resolution: the GPU scales, the CPU only copies rows.
+            let (ys, us, vs) = yuv.strides();
+            let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+            data.clear();
+            data.reserve(width * height + 2 * cw * ch);
+            pack_plane(&mut data, yuv.y(), ys, width, height);
+            pack_plane(&mut data, yuv.u(), us, cw, ch);
+            pack_plane(&mut data, yuv.v(), vs, cw, ch);
+            (width, height)
+        } else {
+            convert_rgb(yuv, self.stream_fps, &mut data)
+        };
         let frame = PreviewFrame {
             width: out_w,
             height: out_h,
-            rgb: std::mem::take(&mut self.rgb_buf),
+            data,
         };
         if let Ok(mut slot) = self.preview_slot.lock() {
             *slot = Some(frame);
@@ -815,6 +823,53 @@ impl PreviewDecoder {
             self.fps_window_frames = 0;
         }
     }
+}
+
+/// CPU fallback: BT.709 conversion with downscaling, used only when the video
+/// shader is unavailable. Returns the output size.
+fn convert_rgb(
+    yuv: &openh264::decoder::DecodedYUV,
+    stream_fps: u8,
+    rgb: &mut Vec<u8>,
+) -> (usize, usize) {
+    let (width, height) = yuv.dimensions();
+    // Cap the preview width: the window is at most ~1120 px wide.
+    // 60 FPS streams cap lower (1280) because every converted frame
+    // is also a full RGB texture upload on the UI thread; at 30 FPS
+    // and below 1920 keeps fullscreen sharp.
+    let cap = if stream_fps > 30 { 1280 } else { 1920 };
+    let step = (width.div_ceil(cap)).max(1);
+    let (out_w, out_h) = (width / step, height / step);
+    let (ys, us, vs) = yuv.strides();
+    let (yp, up, vp) = (yuv.y(), yuv.u(), yuv.v());
+    rgb.resize(out_w * out_h * 3, 0);
+    for oy in 0..out_h {
+        let y = oy * step;
+        let out = &mut rgb[oy * out_w * 3..(oy + 1) * out_w * 3];
+        for ox in 0..out_w {
+            let x = ox * step;
+            // Box-average the luma block instead of picking one
+            // pixel: nearest-neighbour downscaling of 4K aliased
+            // into visible grain. Chroma is already subsampled, so
+            // its centre sample is enough.
+            let mut luma = 0u32;
+            for dy in 0..step {
+                let row = &yp[(y + dy) * ys + x..(y + dy) * ys + x + step];
+                luma += row.iter().map(|&p| u32::from(p)).sum::<u32>();
+            }
+            let yy = (luma / (step * step) as u32) as i32;
+            let cx = (x + step / 2) / 2;
+            let cy = (y + step / 2) / 2;
+            let uu = i32::from(up[cy * us + cx]) - 128;
+            let vv = i32::from(vp[cy * vs + cx]) - 128;
+            let (r, g, b) = yuv_to_rgb(yy, uu, vv);
+            let i = ox * 3;
+            out[i] = r;
+            out[i + 1] = g;
+            out[i + 2] = b;
+        }
+    }
+    (out_w, out_h)
 }
 
 /// BT.709 limited-range YUV to RGB, integer math. The phone encoder
@@ -1005,6 +1060,30 @@ mod tests {
             StreamQuality::Balanced
         );
         assert_eq!(StreamQuality::from_config(None), StreamQuality::Balanced);
+    }
+
+    #[test]
+    fn pack_plane_drops_row_padding() {
+        let plane = [1, 2, 9, 3, 4, 9];
+        let mut out = Vec::new();
+        pack_plane(&mut out, &plane, 3, 2, 2);
+        assert_eq!(out, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn frame_pool_is_bounded() {
+        let pool = FramePool::default();
+        for _ in 0..10 {
+            recycle(
+                &pool,
+                PreviewFrame {
+                    width: 1,
+                    height: 1,
+                    data: vec![0],
+                },
+            );
+        }
+        assert_eq!(pool.lock().map(|p| p.len()).ok(), Some(POOL_SIZE));
     }
 
     #[test]

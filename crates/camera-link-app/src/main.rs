@@ -16,6 +16,7 @@ mod i18n;
 mod stream;
 mod theme;
 mod tray;
+mod video;
 
 use eframe::egui;
 use link_core::{adb, update, LinkSession, TransportKind};
@@ -44,7 +45,12 @@ fn main() -> eframe::Result {
             // Captured now so the tray can restore the native window
             // while egui's update loop is not running (hidden window).
             let native_window = native_window_handle(cc);
-            Ok(Box::new(App::new(cc.egui_ctx.clone(), native_window)))
+            let video = video::Video::new(cc.gl.as_ref());
+            Ok(Box::new(App::new(
+                cc.egui_ctx.clone(),
+                native_window,
+                video,
+            )))
         }),
     );
     match result {
@@ -133,7 +139,7 @@ struct App {
     device_name: String,
     status: String,
     error: Option<String>,
-    texture: Option<egui::TextureHandle>,
+    video: video::Video,
     stats: stream::Stats,
     audio_error: Option<String>,
     update: Option<update::UpdateInfo>,
@@ -174,7 +180,7 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: egui::Context, native_window: Option<usize>) -> Self {
+    fn new(ctx: egui::Context, native_window: Option<usize>, video: video::Video) -> Self {
         let i18n = i18n::I18n::new();
         let hidden_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tray = match tray::Tray::new(
@@ -201,7 +207,7 @@ impl App {
                 .t("Connect your phone with a USB cable, enable USB debugging, then connect.")
                 .into(),
             error: None,
-            texture: None,
+            video,
             stats: stream::Stats::default(),
             audio_error: None,
             update: None,
@@ -306,6 +312,8 @@ impl App {
                         self.audio_enabled,
                         self.quality,
                         self.ctx.clone(),
+                        self.video.wants_planes(),
+                        self.video.pool(),
                     ));
                 }
                 Ok(Err(error)) => {
@@ -342,7 +350,7 @@ impl App {
         self.stream = None;
         self.transport = None;
         self.phase = Phase::Idle;
-        self.texture = None;
+        self.video.clear();
         self.stats = stream::Stats::default();
         self.audio_error = None;
         self.preview_visible_sent = false;
@@ -396,21 +404,13 @@ impl App {
         }
         if let Some(stream) = &self.stream {
             if let Some(frame) = stream.take_preview_frame() {
-                let image = egui::ColorImage::from_rgb([frame.width, frame.height], &frame.rgb);
-                match &mut self.texture {
-                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.texture = Some(ctx.load_texture(
-                            "live-preview",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
-                }
+                self.video.submit(ctx, frame);
             }
             // Preview decode only runs while a preview surface is on
             // screen: not in other sections, not hidden in the tray.
+            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
             let visible = !self.hidden
+                && (!minimized || self.video_window_open)
                 && self.phase == Phase::Streaming
                 && (self.section == Section::Preview
                     || self.preview_fullscreen
@@ -539,7 +539,10 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.video.destroy(gl);
+        }
         // Ensure background ADB/OBS/audio threads never keep the process alive
         // in Task Manager after the window is closed.
         terminate_process();
@@ -595,15 +598,13 @@ impl eframe::App for App {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(egui::Color32::BLACK))
                     .show(ctx, |ui| {
-                        if let Some(texture) = &self.texture {
-                            draw_video(ui, texture);
-                        }
+                        self.video.draw(ui);
                     });
                 return;
             }
         }
         if self.video_window_open {
-            let texture = self.texture.clone();
+            let video = self.video.clone();
             let video_title = self.i18n.t("Camera Link - video").to_string();
             let waiting = self.i18n.t("Waiting for video...").to_string();
             let mut open = true;
@@ -619,8 +620,8 @@ impl eframe::App for App {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::new().fill(egui::Color32::BLACK))
                         .show(ctx, |ui| {
-                            if let Some(texture) = &texture {
-                                draw_video(ui, texture);
+                            if video.has_frame() {
+                                video.draw(ui);
                             } else {
                                 ui.centered_and_justified(|ui| {
                                     ui.label(&waiting);
@@ -1242,7 +1243,7 @@ impl App {
         ui.add_space(10.0);
 
         if self.phase == Phase::Streaming && self.section == Section::Preview {
-            if let Some(texture) = &self.texture {
+            if self.video.has_frame() {
                 let available = ui.available_size();
                 let max_height = (available.y - 110.0).max(120.0);
                 egui::Frame::new()
@@ -1253,7 +1254,7 @@ impl App {
                         ui.allocate_ui_with_layout(
                             egui::vec2(available.x - 16.0, max_height),
                             egui::Layout::top_down(egui::Align::Center),
-                            |ui| draw_video(ui, texture),
+                            |ui| self.video.draw(ui),
                         );
                     });
             } else {
@@ -1752,28 +1753,4 @@ impl App {
             }
         }
     }
-}
-
-/// Draws the video texture filling the available space, preserving aspect.
-fn draw_video(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
-    // Exact-aspect letterbox: centered_and_justified stretched the image to
-    // the layout rect, so a rotated (landscape) stream stayed squeezed into
-    // the portrait bounds. Paint into a centered rect with the texture's
-    // own aspect ratio instead; it follows rotation as soon as the decoded
-    // frame dimensions change.
-    let available = ui.available_size();
-    let size = texture.size_vec2();
-    if size.x <= 0.0 || size.y <= 0.0 || available.x <= 0.0 || available.y <= 0.0 {
-        return;
-    }
-    let scale = (available.x / size.x).min(available.y / size.y);
-    let draw_size = size * scale;
-    let (rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-    let image_rect = egui::Rect::from_center_size(rect.center(), draw_size);
-    ui.painter().image(
-        texture.id(),
-        image_rect,
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        egui::Color32::WHITE,
-    );
 }
