@@ -38,6 +38,14 @@ jobs:
         run: cargo check -p camera-link-app
       - name: OBS plugin receiver core compiles
         run: cargo check --manifest-path crates/obs-plugin/Cargo.toml
+      - name: OBS plugin builds with libobs symbols (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          RUSTFLAGS="-C link-arg=-Wl,-undefined,dynamic_lookup" OBS_API_VER=31.0.0 cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
+          plugin=crates/obs-plugin/target/release/libcamera_link_obs.dylib
+          file "$plugin"
+          nm -gU "$plugin" | grep -q obs_module_load
       - name: Release binary
         run: cargo build --release -p camera-link-app
       - name: Upload binary

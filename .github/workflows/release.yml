@@ -37,12 +37,12 @@ jobs:
             asset_name: camera-link-windows-arm64-setup.exe
           - os: macos-latest
             label: macos-arm64
-            formats: dmg
+            formats: app
             asset_glob: "target/release/*.dmg"
             asset_name: camera-link-macos-arm64.dmg
           - os: macos-15-intel
             label: macos-x64
-            formats: dmg
+            formats: app
             asset_glob: "target/release/*.dmg"
             asset_name: camera-link-macos-x64.dmg
           - os: ubuntu-latest
@@ -75,8 +75,35 @@ jobs:
         shell: bash
         run: |
           cargo packager --release --formats ${{ matrix.formats }} -p camera-link-app
+      - name: Ad-hoc sign app and build DMG (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # Ad-hoc signing only: without an Apple Developer ID the app
+          # cannot be notarized, so Gatekeeper still asks once on first
+          # open. Signing keeps the bundle valid (arm64 requires a
+          # signature to launch at all) and the DMG carries first-open
+          # instructions.
+          app=$(find target/release -maxdepth 2 -name '*.app' | head -1)
+          echo "app bundle: $app"
+          test -n "$app"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          stage=$(mktemp -d)
+          cp -R "$app" "$stage/"
+          ln -s /Applications "$stage/Applications"
+          cat > "$stage/README-FIRST-OPEN.txt" <<'EOF'
+          Camera Link is ad-hoc signed but not notarized (notarization
+          needs a paid Apple Developer ID), so macOS blocks the first
+          launch: "Apple cannot verify that Camera Link is free of
+          malware". Drag Camera Link to Applications, then right-click
+          it and choose Open, confirming Open in the dialog. Or use
+          System Settings > Privacy & Security > Open Anyway. After
+          that first approval it opens normally.
+          EOF
+          hdiutil create -volname "Camera Link" -srcfolder "$stage" -ov -format UDZO "target/release/camera-link-${{ matrix.label }}.dmg"
+          ls -la target/release/*.dmg
       - name: Build OBS plugin
-        continue-on-error: ${{ startsWith(matrix.label, 'macos-') }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -109,23 +136,26 @@ jobs:
               cp crates/obs-plugin/target/release/camera_link_obs.dll dist/camera-link-obs-windows-x64.dll
               ;;
             macos-arm64|macos-x64)
+              # No libobs download: link with -undefined dynamic_lookup so
+              # libobs symbols resolve from the OBS process at load time.
+              # The previous approach copied libobs out of the OBS DMG and
+              # failed silently behind continue-on-error, so no macOS
+              # plugin asset was ever published.
               if [ "${{ matrix.label }}" = "macos-arm64" ]; then
-                pattern='*macOS-Apple.dmg'
                 plugin_asset=camera-link-obs-macos-arm64.dylib
+                want_arch=arm64
               else
-                pattern='*macOS-Intel.dmg'
                 plugin_asset=camera-link-obs-macos-x64.dylib
+                want_arch=x86_64
               fi
-              gh release download --repo obsproject/obs-studio --pattern "$pattern" --dir obs-dl
-              dmg=$(find obs-dl -name '*.dmg' | head -1)
-              echo "OBS dmg: $dmg"
-              hdiutil attach "$dmg" -nobrowse -mountpoint /tmp/obs-mnt
-              libobs=$(find /tmp/obs-mnt -name 'libobs*.dylib' | head -1)
-              echo "libobs: $libobs"
-              cp "$libobs" obs-lib/libobs.dylib
-              hdiutil detach /tmp/obs-mnt || true
-              OBS_LIB_DIR="$PWD/obs-lib" OBS_API_VER=31.0.0 cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
-              cp crates/obs-plugin/target/release/libcamera_link_obs.dylib "dist/$plugin_asset"
+              RUSTFLAGS="-C link-arg=-Wl,-undefined,dynamic_lookup" OBS_API_VER=31.0.0 cargo build --release --manifest-path crates/obs-plugin/Cargo.toml --features obs
+              plugin=crates/obs-plugin/target/release/libcamera_link_obs.dylib
+              file "$plugin"
+              file "$plugin" | grep -q "$want_arch" || { echo "::error::OBS plugin arch mismatch, want $want_arch"; exit 1; }
+              nm -gU "$plugin" | grep -q obs_module_load || { echo "::error::obs_module_load not exported"; exit 1; }
+              cp "$plugin" "dist/$plugin_asset"
+              codesign --force --sign - "dist/$plugin_asset"
+              codesign --verify --strict "dist/$plugin_asset"
               ;;
             windows-arm64)
               gh release download --repo obsproject/obs-studio --pattern '*-Windows-x64.zip' --dir obs-dl
@@ -191,6 +221,25 @@ jobs:
         with:
           path: installers
           merge-multiple: true
+      - name: Verify expected assets are complete
+        if: steps.existing.outputs.exists != 'true'
+        working-directory: installers
+        run: |
+          ls -la
+          for asset in \
+            camera-link-windows-x64-setup.exe \
+            camera-link-windows-arm64-setup.exe \
+            camera-link-macos-arm64.dmg \
+            camera-link-macos-x64.dmg \
+            camera-link-linux-x64.AppImage \
+            camera-link-linux-x64.deb \
+            camera-link-obs-windows-x64.dll \
+            camera-link-obs-windows-arm64.dll \
+            camera-link-obs-macos-arm64.dylib \
+            camera-link-obs-macos-x64.dylib \
+            camera-link-obs-linux-x64.so; do
+            test -s "$asset" || { echo "::error::Missing release asset: $asset"; exit 1; }
+          done
       - name: Generate and verify SHA256SUMS.txt
         if: steps.existing.outputs.exists != 'true'
         working-directory: installers
