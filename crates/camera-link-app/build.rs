@@ -306,8 +306,8 @@ fn build_virtual_camera() {
     // TEMPORARY diagnostic: surface DLL build failures as a
     // compile_error! so the CI annotation carries the real MSVC
     // error. Remove once Windows CI is green.
-    let diag = out_dir.join("vcam_diag.rs");
-    let _ = std::fs::write(&diag, "");
+    let diag = manifest_dir.join("src").join("vcam_diag.rs");
+    let _ = std::fs::write(&diag, "// Temporary CI diagnostic placeholder.\n");
     if target_os == "windows" {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             build_virtual_camera_dll(&vcam_dir, &out_dir, &dll);
