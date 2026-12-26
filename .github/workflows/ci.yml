@@ -62,8 +62,9 @@ jobs:
           test -s "$plugin"
           file "$plugin"
           # Exported OBS entry points must all be present.
+          exports=$(nm -gU "$plugin")
           for symbol in obs_module_load obs_module_unload obs_module_ver obs_module_name obs_module_description obs_module_set_pointer; do
-            nm -gU "$plugin" | grep -q " $symbol\$" || { echo "::error::OBS plugin does not export $symbol"; exit 1; }
+            grep -q " _$symbol\$" <<<"$exports" || { echo "::error::OBS plugin does not export $symbol"; exit 1; }
           done
           # Undefined symbols may only be libobs/system symbols: an
           # undefined internal (camera_link) symbol means a broken link
