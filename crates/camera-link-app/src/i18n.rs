@@ -15,6 +15,20 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("pt", "Português"),
 ];
 
+/// Built-in translations: new keys work offline; the downloaded file, when
+/// available, overrides them.
+fn embedded(code: &str) -> HashMap<String, String> {
+    let text = match code {
+        "it" => include_str!("../../../locales/it.json"),
+        "es" => include_str!("../../../locales/es.json"),
+        "fr" => include_str!("../../../locales/fr.json"),
+        "de" => include_str!("../../../locales/de.json"),
+        "pt" => include_str!("../../../locales/pt.json"),
+        _ => return HashMap::new(),
+    };
+    serde_json::from_str(text).unwrap_or_default()
+}
+
 pub struct I18n {
     pub code: String,
     strings: HashMap<String, String>,
@@ -84,7 +98,7 @@ impl I18n {
             save_language(code);
         }
         self.code = code.to_string();
-        self.strings.clear();
+        self.strings = embedded(code);
         self.generation += 1;
         if code == "en" {
             return;
@@ -92,8 +106,8 @@ impl I18n {
         // Cache first, then refresh from the repository in the background.
         let cache = std::env::temp_dir().join(format!("camera-link-locale-{code}.json"));
         if let Ok(text) = std::fs::read_to_string(&cache) {
-            if let Ok(map) = serde_json::from_str(&text) {
-                self.strings = map;
+            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&text) {
+                self.strings.extend(map);
             }
         }
         let (tx, rx) = channel();
@@ -130,7 +144,7 @@ impl I18n {
                     self.downloading = false;
                     self.rx = None;
                     if let Ok(map) = result {
-                        self.strings = map;
+                        self.strings.extend(map);
                         self.generation += 1;
                     }
                 }

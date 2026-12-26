@@ -30,12 +30,12 @@ pub fn apply(ctx: &egui::Context) {
     visuals.window_fill = SURFACE_CONTAINER;
     visuals.override_text_color = Some(ON_SURFACE);
     visuals.widgets.noninteractive.bg_fill = SURFACE_CONTAINER;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, OUTLINE_VARIANT);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, OUTLINE_VARIANT);
     visuals.widgets.inactive.bg_fill = SURFACE_CONTAINER_HIGH;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, OUTLINE_VARIANT);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, OUTLINE_VARIANT);
     visuals.widgets.inactive.fg_stroke.color = ON_SURFACE;
     visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x2D, 0x31, 0x40);
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, PRIMARY.gamma_multiply(0.5));
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, PRIMARY.gamma_multiply(0.5));
     visuals.widgets.hovered.fg_stroke.color = ON_SURFACE;
     // egui uses active.fg_stroke for .strong() text: it must stay readable
     // on dark surfaces, so keep it ON_SURFACE and darken the active fill.
@@ -91,7 +91,7 @@ pub fn apply(ctx: &egui::Context) {
 pub fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(SURFACE_CONTAINER)
-        .stroke(egui::Stroke::new(1.0, OUTLINE_VARIANT))
+        .stroke(egui::Stroke::new(1.0_f32, OUTLINE_VARIANT))
         .corner_radius(egui::CornerRadius::same(20))
         .inner_margin(egui::Margin::same(18))
         .show(ui, add_contents)
@@ -109,21 +109,6 @@ pub fn filled_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
         )
         .fill(PRIMARY)
         .stroke(egui::Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(20)),
-    )
-}
-
-/// A Material 3 secondary tonal pill button.
-pub fn tonal_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(text)
-                .color(ON_SURFACE)
-                .strong()
-                .size(15.5),
-        )
-        .fill(SURFACE_CONTAINER_HIGH)
-        .stroke(egui::Stroke::new(1.0, OUTLINE_VARIANT))
         .corner_radius(egui::CornerRadius::same(20)),
     )
 }
@@ -147,7 +132,7 @@ pub fn step_badge(ui: &mut egui::Ui, number: &str) {
     painter.circle_stroke(
         rect.center(),
         16.0,
-        egui::Stroke::new(1.0, PRIMARY.gamma_multiply(0.4)),
+        egui::Stroke::new(1.0_f32, PRIMARY.gamma_multiply(0.4)),
     );
     painter.text(
         rect.center(),

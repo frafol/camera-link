@@ -126,14 +126,12 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCommand>, error: Arc<Mutex<Op
                     let samples = playback.resampler.process(&playback.mapped);
                     if let Ok(mut queue) = playback.queue.lock() {
                         queue.extend(samples.iter().copied());
-                        // Bound latency to about one second of audio.
-                        let cap = (playback.device_rate as usize)
-                            .saturating_mul(playback.device_channels)
-                            .max(1);
-                        if queue.len() > cap {
-                            let excess = queue.len() - cap / 2;
-                            queue.drain(..excess);
-                        }
+                        let excess = excess_samples(
+                            queue.len(),
+                            playback.device_rate,
+                            playback.device_channels,
+                        );
+                        queue.drain(..excess);
                     }
                 }
             }
@@ -149,6 +147,20 @@ fn audio_thread(rx: std::sync::mpsc::Receiver<AudioCommand>, error: Arc<Mutex<Op
             }
         }
     }
+}
+
+/// Upper bound on queued audio.
+const MAX_LATENCY_MS: usize = 120;
+
+/// Oldest samples to drop once the queue exceeds the latency bound: it is
+/// trimmed to half the bound, always by whole frames.
+fn excess_samples(queued: usize, rate: u32, channels: usize) -> usize {
+    let cap_frames = rate as usize * MAX_LATENCY_MS / 1000;
+    let queued_frames = queued / channels.max(1);
+    if queued_frames <= cap_frames {
+        return 0;
+    }
+    (queued_frames - cap_frames / 2) * channels.max(1)
 }
 
 fn start_playback(sample_rate: u32, channels: u8) -> Result<Playback, String> {
@@ -285,6 +297,12 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trims_queue_beyond_latency_bound() {
+        assert_eq!(excess_samples(11_520, 48_000, 2), 0);
+        assert_eq!(excess_samples(11_522, 48_000, 2), 11_522 - 5_760);
+    }
 
     #[test]
     fn decodes_and_maps_s16le_frames() {
