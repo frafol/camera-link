@@ -427,7 +427,8 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     let objects = match cc_build.try_compile_intermediates() {
         Ok(objects) => objects,
         Err(err) => {
-            let detail: Vec<&str> = err.to_string().lines().take(20).collect();
+            let message = err.to_string();
+            let detail: Vec<&str> = message.lines().take(20).collect();
             panic!(
                 "compiling virtual webcam C++ sources failed\n::error::vcam compile: {}",
                 detail.join(" | ")
