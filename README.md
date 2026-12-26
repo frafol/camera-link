@@ -47,6 +47,17 @@ can be turned off in **Settings**. On Linux the tray needs a panel that
 hosts StatusNotifier items (KDE, GNOME with an extension, most others);
 without one, closing the window quits the app.
 
+**Settings** also has **Open at startup** (off by default; normal, or
+minimized to the tray) and **Auto-connect via ADB in the background**
+(off by default). Open at startup registers per-user, no administrator
+rights: the Windows `HKCU\...\Run` value, a macOS LaunchAgent plist,
+or a Linux XDG autostart `.desktop` entry; minimized passes
+`--minimized`, which starts hidden in the tray (the window is shown if
+no tray is available). With auto-connect on, while the window is
+minimized or hidden in the tray and no phone is connected, Camera Link
+silently retries the ADB connection every 15 seconds without showing
+errors, and stops once connected or when the window is restored.
+
 ## Transport and audio
 
 - **USB / ADB:** Camera Link runs `adb forward` to the phone's loopback
@@ -129,6 +140,10 @@ transmission; Camera Link's "Connect via Wi-Fi" takes the IP address, port
 and 6-digit pairing code shown on the phone and connects to the phone's
 integrated Live Wi-Fi server. Preview, OBS, audio and stats work exactly
 as over ADB. Same local network required; the code changes every session.
+Successful Wi-Fi connections (and any address saved with **Save
+connection**) are remembered under **Recent Wi-Fi connections** - host
+and port only, never the pairing code; clicking one fills the address
+and asks only for the current code.
 
 **Virtual webcam** (toggle on the Devices screen, frames from the decoded
 stream, decode also runs while the preview is hidden):
@@ -136,7 +151,7 @@ stream, decode also runs while the preview is hidden):
 | Platform | Status |
 | --- | --- |
 | Linux | Working output to a v4l2loopback device (YU12). One-time setup if missing: `sudo modprobe v4l2loopback devices=1 card_label="Camera Link" exclusive_caps=1`. The app never runs sudo itself. |
-| Windows | App publishes frames to shared memory; the DirectShow filter that makes "Camera Link" selectable is scaffolded in `crates/virtual-camera-windows` and not yet shipped/registered. Fallback: OBS Virtual Camera. |
+| Windows | Working DirectShow virtual webcam. On enable, the app extracts the embedded filter DLL (`crates/virtual-camera-windows`, softcam-based) to `%LOCALAPPDATA%\Camera Link\vcam\camera_link_vcam.dll`, registers "Camera Link" per-user under `HKCU\Software\Classes` (no administrator rights) and pushes frames through the DLL sender API (BGR24, capped at 1920x1080). It appears in DirectShow apps such as Google Meet in Chrome, OBS and Zoom; enabled without a stream it shows a dark placeholder. The Windows Camera app uses Media Foundation and does not list DirectShow cameras, so it never appears there. Turning the toggle off stops the frames but keeps the device registered; "Remove virtual webcam" unregisters it. |
 | macOS | Blocked on Apple Developer ID signing/notarization for a CoreMediaIO system extension; scaffold in `crates/virtual-camera-macos`. Fallback: OBS Virtual Camera. |
 
 ## Known limitations

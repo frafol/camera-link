@@ -9,7 +9,9 @@ use std::sync::mpsc;
 
 /// Validates user input before any network attempt: host must be a plain
 /// IPv4/hostname without spaces or header injection, code exactly 6 digits.
-pub fn validate(host: &str, code: &str) -> Result<(), String> {
+/// Host-only validation, for saving a recent connection before the
+/// pairing code is known.
+pub fn validate_host(host: &str) -> Result<(), String> {
     let host = host.trim();
     if host.is_empty()
         || host.len() > 253
@@ -19,6 +21,11 @@ pub fn validate(host: &str, code: &str) -> Result<(), String> {
     {
         return Err("enter the phone IP address shown in LIVE Wi-Fi mode".into());
     }
+    Ok(())
+}
+
+pub fn validate(host: &str, code: &str) -> Result<(), String> {
+    validate_host(host)?;
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return Err("enter the 6-digit pairing code shown on the phone".into());
     }
@@ -64,5 +71,8 @@ mod tests {
         assert!(validate("192.168.1.20\r\nX: y", "123456").is_err());
         assert!(validate("192.168.1.20", "12345").is_err());
         assert!(validate("192.168.1.20", "12345a").is_err());
+        assert!(validate_host("192.168.1.20").is_ok());
+        assert!(validate_host("").is_err());
+        assert!(validate_host("192.168.1.20:8765").is_err());
     }
 }

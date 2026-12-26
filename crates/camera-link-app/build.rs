@@ -225,6 +225,7 @@ fn main() {
             println!("cargo:warning=Could not embed Windows icon resource: {err}");
         }
     }
+    build_virtual_camera();
 }
 
 /// Wraps a PNG image inside a single-entry Windows `.ico` container.
@@ -275,4 +276,225 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, ()> {
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------
+// Windows virtual webcam (DirectShow filter DLL)
+//
+// On Windows/MSVC targets this compiles the vendored C++ sources in
+// crates/virtual-camera-windows into camera_link_vcam.dll inside
+// OUT_DIR and exports its path as CAMERA_LINK_VCAM_DLL so the app can
+// embed it with include_bytes!(env!("CAMERA_LINK_VCAM_DLL")). On every
+// other target the variable points at an empty placeholder file so the
+// include_bytes! still compiles; the app only uses the bytes on
+// Windows.
+// ---------------------------------------------------------------------
+
+fn build_virtual_camera() {
+    use std::path::PathBuf;
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let dll = out_dir.join("camera_link_vcam.dll");
+    let manifest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
+    let vcam_dir = manifest_dir.join("..").join("virtual-camera-windows");
+    // The C++ sources live outside this package, so cargo would not
+    // otherwise rerun this script when they change.
+    println!("cargo:rerun-if-changed={}", vcam_dir.display());
+
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        build_virtual_camera_dll(&vcam_dir, &out_dir, &dll);
+    } else {
+        write_placeholder(&dll);
+    }
+    println!("cargo:rustc-env=CAMERA_LINK_VCAM_DLL={}", dll.display());
+}
+
+fn write_placeholder(dll: &Path) {
+    let already_empty = std::fs::metadata(dll)
+        .map(|m| m.len() == 0)
+        .unwrap_or(false);
+    if !already_empty {
+        std::fs::write(dll, []).expect("write virtual webcam placeholder");
+    }
+}
+
+/// Cross-compiling to Windows from a non-Windows host: the `cc`
+/// build-dependency is only present on Windows hosts, so there is no
+/// MSVC to invoke. Emit the placeholder (the app will report the
+/// virtual webcam as unavailable) instead of failing the build.
+/// Native Windows builds, which is what CI does, compile the real DLL.
+#[cfg(not(windows))]
+fn build_virtual_camera_dll(_vcam_dir: &Path, _out_dir: &Path, dll: &Path) {
+    println!(
+        "cargo:warning=Cross-compiling to Windows from a non-Windows host: \
+         camera_link_vcam.dll will be an empty placeholder. \
+         Build on Windows to embed the real virtual webcam DLL."
+    );
+    write_placeholder(dll);
+}
+
+/// Compiles and links camera_link_vcam.dll with MSVC in a single
+/// `cl.exe /LD` invocation. The `cc` crate is used only to locate the
+/// compiler for the target architecture (x64 or ARM64) and to obtain
+/// the INCLUDE/LIB/PATH environment from the Visual Studio install;
+/// `cc::Build::compile` itself only produces a static library.
+#[cfg(windows)]
+fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if !target.contains("msvc") {
+        panic!(
+            "camera_link_vcam.dll requires an MSVC target (got {target}); \
+             build with e.g. x86_64-pc-windows-msvc or aarch64-pc-windows-msvc"
+        );
+    }
+    let release = std::env::var("PROFILE").as_deref() != Ok("debug");
+
+    let src_dir = vcam_dir.join("src");
+    // Explicit source list, mirroring the upstream softcam projects:
+    // the filter/sender translation unit, softcamcore, and the
+    // Microsoft DirectShow Base Classes.
+    let sources: Vec<PathBuf> = [
+        "camera_link_vcam.cpp",
+        "softcamcore/DShowSoftcam.cpp",
+        "softcamcore/FrameBuffer.cpp",
+        "softcamcore/Misc.cpp",
+        "softcamcore/SenderAPI.cpp",
+        "softcamcore/Watchdog.cpp",
+        "baseclasses/amfilter.cpp",
+        "baseclasses/amvideo.cpp",
+        "baseclasses/combase.cpp",
+        "baseclasses/dllentry.cpp",
+        "baseclasses/dllsetup.cpp",
+        "baseclasses/mtype.cpp",
+        "baseclasses/source.cpp",
+        "baseclasses/winutil.cpp",
+        "baseclasses/wxdebug.cpp",
+        "baseclasses/wxlist.cpp",
+        "baseclasses/wxutil.cpp",
+    ]
+    .iter()
+    .map(|rel| src_dir.join(rel))
+    .collect();
+    for source in &sources {
+        assert!(
+            source.is_file(),
+            "virtual webcam source missing: {}",
+            source.display()
+        );
+    }
+    let def_file = src_dir.join("camera_link_vcam.def");
+
+    let obj_dir = out_dir.join("vcam-obj");
+    std::fs::create_dir_all(&obj_dir).expect("create virtual webcam object directory");
+
+    let mut cc_build = cc::Build::new();
+    cc_build.cpp(true).std("c++17");
+    let compiler = cc_build.get_compiler();
+
+    let mut cmd = Command::new(compiler.path());
+    for (key, value) in compiler.env() {
+        cmd.env(key, value);
+    }
+    cmd.args(compiler.args());
+    cmd.arg("/nologo")
+        .arg("/LD") // build a DLL
+        .arg("/EHsc")
+        .arg("/std:c++17")
+        .arg("/permissive-")
+        .arg("/sdl")
+        .arg("/W3")
+        .arg("/utf-8")
+        .arg("/MP"); // parallel compile of the translation units
+    if release {
+        // Match the Rust MSVC default dynamic CRT; the DLL is loaded
+        // both by this app and by arbitrary DirectShow consumers, so
+        // it must not depend on a debug CRT.
+        cmd.args(["/MD", "/O2", "/DNDEBUG"]);
+    } else {
+        cmd.args(["/MDd", "/Od", "/Z7", "/D_DEBUG"]);
+    }
+    // Defines from the upstream .vcxproj files: WIN32 and
+    // _CRT_SECURE_NO_WARNINGS are explicit there, UNICODE/_UNICODE come
+    // from CharacterSet=Unicode, _WINDOWS/_USRDLL from the DLL project
+    // type. (_LIB is only for the Base Classes static library upstream
+    // and is intentionally not defined here.)
+    cmd.args([
+        "/DWIN32",
+        "/D_WINDOWS",
+        "/D_USRDLL",
+        "/DUNICODE",
+        "/D_UNICODE",
+        "/D_CRT_SECURE_NO_WARNINGS",
+    ]);
+    cmd.arg(format!("/I{}", src_dir.display()));
+    cmd.arg(format!("/I{}", src_dir.join("baseclasses").display()));
+    // /Fo with a trailing backslash puts every .obj in obj_dir.
+    cmd.arg(format!("/Fo{}\\", obj_dir.display()));
+    cmd.arg(format!("/Fe{}", dll.display()));
+    cmd.args(&sources);
+    cmd.arg("/link");
+    cmd.arg(format!("/DEF:{}", def_file.display()));
+    cmd.arg(format!(
+        "/IMPLIB:{}",
+        obj_dir.join("camera_link_vcam.lib").display()
+    ));
+    // Pin the machine type so a compiler for the wrong architecture
+    // fails loudly instead of embedding an unloadable DLL.
+    match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => {
+            cmd.arg("/MACHINE:X64");
+        }
+        Ok("aarch64") => {
+            cmd.arg("/MACHINE:ARM64");
+        }
+        Ok("x86") => {
+            cmd.arg("/MACHINE:X86");
+        }
+        _ => {}
+    }
+    if release {
+        cmd.args(["/OPT:REF", "/OPT:ICF"]);
+    }
+    // strmiids/winmm/ole32/oleaut32/uuid/advapi32/user32/gdi32 cover
+    // the DirectShow, COM, multimedia-timer and registry calls;
+    // kernel32/shell32 are the remaining upstream defaults. The CRT
+    // import library follows from /MD or /MDd above.
+    cmd.args([
+        "strmiids.lib",
+        "winmm.lib",
+        "ole32.lib",
+        "oleaut32.lib",
+        "uuid.lib",
+        "advapi32.lib",
+        "user32.lib",
+        "gdi32.lib",
+        "kernel32.lib",
+        "shell32.lib",
+    ]);
+
+    let output = cmd
+        .output()
+        .unwrap_or_else(|err| panic!("failed to run MSVC compiler {:?}: {err}", compiler.path()));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        panic!(
+            "building camera_link_vcam.dll failed ({})\n--- cl stdout ---\n{stdout}\n--- cl stderr ---\n{stderr}",
+            output.status
+        );
+    }
+    // Surface compiler warnings in the cargo output (capped).
+    for line in stdout.lines().chain(stderr.lines()).take(20) {
+        let line = line.trim();
+        if !line.is_empty() {
+            println!("cargo:warning=camera_link_vcam: {line}");
+        }
+    }
+    let dll_len = std::fs::metadata(dll).map(|m| m.len()).unwrap_or(0);
+    assert!(dll_len > 0, "camera_link_vcam.dll was not produced");
 }
