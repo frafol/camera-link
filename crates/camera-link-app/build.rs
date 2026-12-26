@@ -303,7 +303,7 @@ fn build_virtual_camera() {
     println!("cargo:rerun-if-changed={}", vcam_dir.display());
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "windows" && std::env::var_os("CAMERA_LINK_BUILD_VCAM_DLL").is_some() {
+    if target_os == "windows" {
         build_virtual_camera_dll(&vcam_dir, &out_dir, &dll);
     } else {
         write_placeholder(&dll);
@@ -335,11 +335,10 @@ fn build_virtual_camera_dll(_vcam_dir: &Path, _out_dir: &Path, dll: &Path) {
     write_placeholder(dll);
 }
 
-/// Compiles and links camera_link_vcam.dll with MSVC in a single
-/// `cl.exe /LD` invocation. The `cc` crate is used only to locate the
-/// compiler for the target architecture (x64 or ARM64) and to obtain
-/// the INCLUDE/LIB/PATH environment from the Visual Studio install;
-/// `cc::Build::compile` itself only produces a static library.
+/// Compiles camera_link_vcam.dll with MSVC: the `cc` crate builds
+/// the C++ sources into a static library (compiler discovery,
+/// INCLUDE/LIB environment, architecture and CRT selection), then
+/// link.exe links the DLL with the .def exports.
 #[cfg(windows)]
 fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
     use std::path::PathBuf;
@@ -435,7 +434,7 @@ fn build_virtual_camera_dll(vcam_dir: &Path, out_dir: &Path, dll: &Path) {
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("link.exe"));
     let mut cmd = Command::new(&linker);
-    for (key, value) in compiler.env() {
+    for (key, value) in compiler.get_envs() {
         cmd.env(key, value);
     }
     cmd.arg("/NOLOGO")
