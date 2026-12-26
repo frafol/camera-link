@@ -18,9 +18,10 @@ mod stream;
 mod theme;
 mod tray;
 mod video;
+mod virtual_webcam;
 
 use eframe::egui;
-use link_core::{adb, update, LinkSession, TransportKind};
+use link_core::{adb, update, wifi, LinkSession, TransportKind};
 use link_protocol::Packet;
 use std::io::Read;
 use std::time::Duration;
@@ -182,6 +183,10 @@ struct App {
     tray_labels_generation: u64,
     /// Encoder quality sent to the phone for the announced format.
     quality: stream::StreamQuality,
+    wifi_host: String,
+    wifi_port: String,
+    wifi_code: String,
+    virtual_webcam: bool,
     ctx: egui::Context,
 }
 
@@ -227,6 +232,10 @@ impl App {
             quality: stream::StreamQuality::from_config(
                 config::get_string("stream_quality").as_deref(),
             ),
+            wifi_host: config::get_string("wifi_host").unwrap_or_default(),
+            wifi_port: config::get_string("wifi_port").unwrap_or_else(|| "8765".into()),
+            wifi_code: String::new(),
+            virtual_webcam: config::get_bool("virtual_webcam", false),
             i18n,
             obs_status: None,
             obs_rx: None,
@@ -286,6 +295,72 @@ impl App {
         });
     }
 
+    /// Wi-Fi connection to the phone's integrated Live Wi-Fi server.
+    /// No ADB wireless pairing: IP + 6-digit pairing code from the phone.
+    fn connect_wifi(&mut self) {
+        if self.connect_rx.is_some()
+            || self.phase == Phase::Connecting
+            || self.phase == Phase::Streaming
+        {
+            return;
+        }
+        let port: u16 = match self.wifi_port.trim().parse() {
+            Ok(port) if port >= 1024 => port,
+            _ => {
+                self.error = Some(self.i18n.t("Enter the port shown on the phone.").into());
+                return;
+            }
+        };
+        if let Err(error) = wifi::validate(&self.wifi_host, &self.wifi_code) {
+            self.error = Some(error);
+            return;
+        }
+        config::set("wifi_host", self.wifi_host.trim().into());
+        config::set("wifi_port", self.wifi_port.trim().into());
+        self.error = None;
+        self.phase = Phase::Connecting;
+        self.status = self.i18n.t("Connecting through Wi-Fi...").into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.connect_rx = Some(rx);
+        let host = self.wifi_host.clone();
+        let code = self.wifi_code.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(wifi::connect(&host, port, &code));
+        });
+    }
+
+    fn set_virtual_webcam(&mut self, enabled: bool) {
+        self.virtual_webcam = enabled;
+        config::set("virtual_webcam", enabled.into());
+        if let Some(stream) = &self.stream {
+            stream.set_virtual_webcam(enabled);
+        }
+    }
+
+    fn virtual_webcam_toggle(&mut self, ui: &mut egui::Ui) {
+        let mut enabled = self.virtual_webcam;
+        if ui
+            .checkbox(&mut enabled, self.i18n.t("Virtual webcam"))
+            .changed()
+        {
+            self.set_virtual_webcam(enabled);
+        }
+        if self.virtual_webcam {
+            ui.label(
+                egui::RichText::new(self.i18n.t(
+                    "The phone appears as a webcam in other apps while streaming (platform notes in README).",
+                ))
+                .color(theme::ON_SURFACE_VARIANT),
+            );
+            // Honest per-platform status (Linux v4l2loopback setup,
+            // Windows filter registration, macOS OBS fallback).
+            ui.label(
+                egui::RichText::new(virtual_webcam::VirtualWebcam::platform_status())
+                    .color(theme::ON_SURFACE_VARIANT),
+            );
+        }
+    }
+
     fn set_audio_enabled(&mut self, enabled: bool) {
         self.audio_enabled = enabled;
         if let Some(stream) = &self.stream {
@@ -312,7 +387,7 @@ impl App {
                 Ok(Ok(session)) => {
                     self.connect_rx = None;
                     self.preview_visible_sent = false;
-                    self.stream = Some(stream::spawn(
+                    let handle = stream::spawn(
                         session,
                         &self.obs,
                         self.audio_enabled,
@@ -320,7 +395,11 @@ impl App {
                         self.ctx.clone(),
                         self.video.wants_planes(),
                         self.video.pool(),
-                    ));
+                    );
+                    if self.virtual_webcam {
+                        handle.set_virtual_webcam(true);
+                    }
+                    self.stream = Some(handle);
                 }
                 Ok(Err(error)) => {
                     self.connect_rx = None;
@@ -1493,6 +1572,34 @@ impl App {
                     );
                 });
             });
+        });
+        ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            ui.label(egui::RichText::new(self.i18n.t("Wi-Fi connection")).strong());
+            ui.label(
+                egui::RichText::new(self.i18n.t(
+                    "On the phone open LIVE, choose Wi-Fi and start transmission. Enter the IP address and the 6-digit pairing code shown there. No ADB pairing needed.",
+                ))
+                .color(theme::ON_SURFACE_VARIANT),
+            );
+            ui.horizontal(|ui| {
+                ui.label(self.i18n.t("Phone IP"));
+                ui.add(egui::TextEdit::singleline(&mut self.wifi_host).desired_width(150.0));
+                ui.label(self.i18n.t("Port"));
+                ui.add(egui::TextEdit::singleline(&mut self.wifi_port).desired_width(70.0));
+                ui.label(self.i18n.t("Pairing code"));
+                ui.add(egui::TextEdit::singleline(&mut self.wifi_code).desired_width(90.0));
+            });
+            if ui
+                .add_enabled(
+                    self.phase != Phase::Connecting && self.phase != Phase::Streaming,
+                    egui::Button::new(self.i18n.t("Connect via Wi-Fi")),
+                )
+                .clicked()
+            {
+                self.connect_wifi();
+            }
+            self.virtual_webcam_toggle(ui);
         });
         ui.add_space(12.0);
         ui.label(

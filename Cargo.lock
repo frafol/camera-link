@@ -672,11 +672,12 @@ dependencies = [
 
 [[package]]
 name = "camera-link-app"
-version = "0.2.17"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "eframe",
  "egui",
+ "libc",
  "link-core",
  "link-protocol",
  "openh264",
@@ -2224,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "link-core"
-version = "0.2.17"
+version = "0.3.0"
 dependencies = [
  "link-protocol",
  "serde",
@@ -2234,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "link-protocol"
-version = "0.2.17"
+version = "0.3.0"
 
 [[package]]
 name = "linux-raw-sys"

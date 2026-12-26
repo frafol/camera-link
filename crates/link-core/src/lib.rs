@@ -1,12 +1,13 @@
 //! Transport between Camera Link desktop and the Camera Android app.
 //!
-//! ADB only: `adb forward` to the phone's loopback WebSocket server. This
-//! needs USB debugging enabled on the phone, but nothing extra to install on the
-//! computer (Android platform-tools are downloaded automatically when ADB is
-//! not installed).
+//! Two transports to the phone companion WebSocket server: ADB
+//! (`adb forward` to loopback, USB debugging required) and Wi-Fi (the
+//! phone's integrated Live Wi-Fi server on the LAN, pairing code required,
+//! no ADB pairing involved).
 
 pub mod adb;
 pub mod update;
+pub mod wifi;
 
 /// Path of the diagnostic log, in the system temporary directory.
 pub fn log_path() -> std::path::PathBuf {
@@ -41,12 +42,14 @@ use std::sync::mpsc::{Receiver, Sender};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
     Adb,
+    Wifi,
 }
 
 impl TransportKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Adb => "USB (ADB)",
+            Self::Wifi => "Wi-Fi",
         }
     }
 }

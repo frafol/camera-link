@@ -122,6 +122,23 @@ cargo run -p camera-link-app
 | `crates/obs-plugin` | OBS source receiver, H.264 decoder and audio output |
 | `.github/workflows/` | CI and release packaging |
 
+## Wi-Fi connection and virtual webcam
+
+**Wi-Fi (no ADB pairing):** on the phone open LIVE, choose Wi-Fi and start
+transmission; Camera Link's "Connect via Wi-Fi" takes the IP address, port
+and 6-digit pairing code shown on the phone and connects to the phone's
+integrated Live Wi-Fi server. Preview, OBS, audio and stats work exactly
+as over ADB. Same local network required; the code changes every session.
+
+**Virtual webcam** (toggle on the Devices screen, frames from the decoded
+stream, decode also runs while the preview is hidden):
+
+| Platform | Status |
+| --- | --- |
+| Linux | Working output to a v4l2loopback device (YU12). One-time setup if missing: `sudo modprobe v4l2loopback devices=1 card_label="Camera Link" exclusive_caps=1`. The app never runs sudo itself. |
+| Windows | App publishes frames to shared memory; the DirectShow filter that makes "Camera Link" selectable is scaffolded in `crates/virtual-camera-windows` and not yet shipped/registered. Fallback: OBS Virtual Camera. |
+| macOS | Blocked on Apple Developer ID signing/notarization for a CoreMediaIO system extension; scaffold in `crates/virtual-camera-macos`. Fallback: OBS Virtual Camera. |
+
 ## Known limitations
 
 - USB (ADB) mode requires USB debugging enabled on the phone.

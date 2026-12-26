@@ -18,9 +18,14 @@ fn main() {
     println!("cargo:rustc-env=OBS_API_VER_PACKED={packed}");
 
     if std::env::var_os("CARGO_FEATURE_OBS").is_some() {
+        // Only link libobs when CI provides it via OBS_LIB_DIR
+        // (Windows/Linux). On macOS there is no libobs to link: the
+        // workflow builds with -undefined dynamic_lookup and libobs
+        // symbols resolve from the OBS process at load time, so an
+        // unconditional -lobs fails the link ("library 'obs' not found").
         if let Ok(dir) = std::env::var("OBS_LIB_DIR") {
             println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=obs");
         }
-        println!("cargo:rustc-link-lib=obs");
     }
 }

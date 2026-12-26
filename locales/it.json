@@ -103,5 +103,15 @@
   "Data saver": "Risparmio dati",
   "Balanced (recommended)": "Bilanciata (consigliata)",
   "High": "Alta",
-  "Encoder bitrate sent to the phone for the current format. Balanced matches the recommended bitrate for the resolution and frame rate; High uses more USB bandwidth for a cleaner picture.": "Bitrate encoder inviato al telefono per il formato corrente. Bilanciata usa il bitrate consigliato per risoluzione e frame rate; Alta usa più banda USB per un'immagine più pulita."
+  "Encoder bitrate sent to the phone for the current format. Balanced matches the recommended bitrate for the resolution and frame rate; High uses more USB bandwidth for a cleaner picture.": "Bitrate encoder inviato al telefono per il formato corrente. Bilanciata usa il bitrate consigliato per risoluzione e frame rate; Alta usa più banda USB per un'immagine più pulita.",
+  "Wi-Fi connection": "Connessione Wi-Fi",
+  "On the phone open LIVE, choose Wi-Fi and start transmission. Enter the IP address and the 6-digit pairing code shown there. No ADB pairing needed.": "Sul telefono apri LIVE, scegli Wi-Fi e avvia la trasmissione. Inserisci l'indirizzo IP e il codice di abbinamento di 6 cifre mostrati. Nessun abbinamento ADB necessario.",
+  "Phone IP": "IP telefono",
+  "Port": "Porta",
+  "Pairing code": "Codice di abbinamento",
+  "Connect via Wi-Fi": "Connetti via Wi-Fi",
+  "Connecting through Wi-Fi...": "Connessione Wi-Fi in corso...",
+  "Enter the port shown on the phone.": "Inserisci la porta mostrata sul telefono.",
+  "Virtual webcam": "Webcam virtuale",
+  "The phone appears as a webcam in other apps while streaming (platform notes in README).": "Il telefono appare come webcam nelle altre app durante la trasmissione (note per piattaforma nel README)."
 }

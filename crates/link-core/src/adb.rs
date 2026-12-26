@@ -99,7 +99,15 @@ fn run(
             String::from_utf8_lossy(&forward.stderr).trim()
         ));
     }
-    let result = run_forwarded(port, events, control);
+    let result = run_companion(
+        "127.0.0.1",
+        port,
+        None,
+        TransportKind::Adb,
+        "Android phone (ADB)",
+        events,
+        control,
+    );
     // Always drop the forward again, whatever happened to the session.
     let _ = adb_command()
         .args(["-s", &serial, "forward", "--remove", &format!("tcp:{port}")])
@@ -172,13 +180,21 @@ fn send_packet(events: &mpsc::SyncSender<LinkEvent>, packet: Packet) -> bool {
     }
 }
 
-fn run_forwarded(
+/// Shared companion WebSocket client for ADB (loopback, no code) and
+/// Wi-Fi (LAN address of the phone's integrated Live server, pairing
+/// code header). Same packet protocol either way.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_companion(
+    host: &str,
     port: u16,
+    pairing_code: Option<&str>,
+    kind: TransportKind,
+    device_name: &str,
     events: &mpsc::SyncSender<LinkEvent>,
     control: &mpsc::Receiver<Packet>,
 ) -> Result<(), String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
-        .map_err(|e| format!("cannot reach phone companion endpoint: {e}"))?;
+    let mut stream = TcpStream::connect((host, port))
+        .map_err(|e| format!("cannot reach phone companion endpoint at {host}:{port}: {e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_millis(250)))
         .ok();
@@ -188,9 +204,12 @@ fn run_forwarded(
     let key_bytes = websocket_key_bytes();
     let key = base64_encode(&key_bytes);
     let expected_accept = websocket_accept(&key);
+    let pairing_header = pairing_code
+        .map(|code| format!("X-Pairing-Code: {code}\r\n"))
+        .unwrap_or_default();
     let handshake = format!(
-        "GET /companion HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n\
-         Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /companion HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{pairing_header}\r\n"
     );
     stream
         .write_all(handshake.as_bytes())
@@ -217,7 +236,10 @@ fn run_forwarded(
             Err(e) => return Err(format!("companion handshake failed: {e}")),
         };
         if read == 0 {
-            return Err("phone closed the companion connection: on the phone, start Live in USB (ADB) mode first, then connect from Camera Link".into());
+            return Err(match kind {
+                TransportKind::Wifi => "phone closed the companion connection: on the phone, start LIVE in Wi-Fi mode first, then connect from Camera Link".into(),
+                TransportKind::Adb => "phone closed the companion connection: on the phone, start Live in USB (ADB) mode first, then connect from Camera Link".into(),
+            });
         }
         buffer.extend_from_slice(&chunk[..read]);
         if buffer.len() > 16 * 1024 && find(&buffer, b"\r\n\r\n").is_none() {
@@ -231,6 +253,14 @@ fn run_forwarded(
                 .nth(1)
                 .is_some_and(|code| code == "101")
             {
+                if kind == TransportKind::Wifi
+                    && status_line.split_whitespace().nth(1) == Some("403")
+                {
+                    return Err(
+                        "pairing code rejected by the phone: check the 6-digit code shown in LIVE Wi-Fi mode"
+                            .into(),
+                    );
+                }
                 return Err(format!("companion handshake rejected: {status_line}"));
             }
             let headers = head.to_ascii_lowercase();
@@ -251,8 +281,8 @@ fn run_forwarded(
     }
 
     let _ = events.send(LinkEvent::Connected {
-        kind: TransportKind::Adb,
-        device_name: "Android phone (ADB)".into(),
+        kind,
+        device_name: device_name.into(),
     });
 
     loop {
@@ -264,7 +294,8 @@ fn run_forwarded(
                     let payload = link_protocol::encode_packet(&packet);
                     let frame = encode_client_frame(&payload);
                     if stream.write_all(&frame).is_err() {
-                        let _ = events.send(LinkEvent::Disconnected("ADB write failed".into()));
+                        let _ =
+                            events.send(LinkEvent::Disconnected("connection write failed".into()));
                         return Ok(());
                     }
                 }
