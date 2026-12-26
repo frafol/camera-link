@@ -19,7 +19,6 @@ mod startup;
 mod stream;
 mod theme;
 mod tray;
-mod vcam_diag;
 mod video;
 mod virtual_webcam;
 
