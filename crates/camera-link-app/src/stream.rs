@@ -714,6 +714,11 @@ impl PreviewDecoder {
             let message = match self.messages.recv_timeout(Duration::from_millis(250)) {
                 Ok(message) => message,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Keep virtual-webcam frames flowing while the
+                    // phone encoder restarts (rotation/reconnect):
+                    // a stalled device gets dropped by consumer
+                    // apps and must be reselected.
+                    self.vcam.tick();
                     // Decay the preview rate when nothing is converting.
                     if self.fps_window_start.elapsed() >= Duration::from_secs(1) {
                         self.fps_window_start = Instant::now();
@@ -738,6 +743,9 @@ impl PreviewDecoder {
                     self.mismatch_logged = (0, 0);
                     self.vcam
                         .set_announced_dims(width as usize, height as usize);
+                    // Rotation sends a new Config; keep the last
+                    // canvas frame flowing until the new keyframe.
+                    self.vcam.tick();
                     self.sps_pps = sps_pps;
                     // Note: OpenH264's num_threads option is documented
                     // by the crate as likely to segfault, and the phone
