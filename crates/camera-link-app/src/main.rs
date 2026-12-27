@@ -29,6 +29,12 @@ use std::io::Read;
 use std::time::Duration;
 
 fn main() -> eframe::Result {
+    // Elevated virtual-webcam registration helper: the same
+    // executable relaunched with UAC approval to write the machine
+    // (HKLM) DirectShow registration. Never opens a window.
+    if let Some(code) = virtual_webcam::helper_exit_code() {
+        std::process::exit(code);
+    }
     // `--minimized` is what the "open at startup, minimized" registration
     // passes: start hidden in the system tray (see App::new; if the tray
     // is unavailable the window is shown instead of becoming invisible).
@@ -220,10 +226,18 @@ struct App {
     /// the window on the first frame instead of staying invisible.
     show_window_on_first_frame: bool,
     virtual_webcam: bool,
-    /// Result of the Windows "Remove virtual webcam" action, shown
-    /// under the toggle until the next toggle change.
+    /// Result of the last Windows virtual-webcam registration
+    /// action (register/remove), shown under the toggle.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    vcam_remove_status: Option<String>,
+    vcam_status: Option<String>,
+    /// In-flight registration action (may wait on a UAC prompt, so
+    /// it runs off the UI thread).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    vcam_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Registry diagnostics snapshot, refreshed after every
+    /// registration action and toggle change.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    vcam_diagnostics: String,
     ctx: egui::Context,
 }
 
@@ -317,7 +331,9 @@ impl App {
             auto_shared,
             show_window_on_first_frame: start_minimized && !hidden,
             virtual_webcam,
-            vcam_remove_status: None,
+            vcam_status: None,
+            vcam_rx: None,
+            vcam_diagnostics: virtual_webcam::diagnostics(),
             i18n,
             obs_status: None,
             obs_rx: None,
@@ -429,6 +445,62 @@ impl App {
         if let Some(stream) = &self.stream {
             stream.set_virtual_webcam(enabled);
         }
+        // Register on enable even before a phone connects: other
+        // apps must list the camera (dark placeholder) without
+        // waiting for a stream, and the one-time administrator
+        // prompt belongs to this click, not to a background thread.
+        #[cfg(target_os = "windows")]
+        if enabled {
+            self.start_vcam_registration();
+        }
+    }
+
+    /// Runs a Windows registration action off the UI thread (it may
+    /// wait on the UAC prompt and the elevated helper).
+    #[cfg(target_os = "windows")]
+    fn start_vcam_action(
+        &mut self,
+        action: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        if self.vcam_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.vcam_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(action());
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_vcam_registration(&mut self) {
+        self.start_vcam_action(virtual_webcam::ensure_registered);
+    }
+
+    fn poll_vcam(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(rx) = &self.vcam_rx {
+            match rx.try_recv() {
+                Ok(Ok(note)) => {
+                    self.vcam_rx = None;
+                    self.vcam_status = Some(note);
+                    self.vcam_diagnostics = virtual_webcam::diagnostics();
+                }
+                Ok(Err(error)) => {
+                    self.vcam_rx = None;
+                    self.vcam_status = Some(
+                        self.i18n
+                            .t("Virtual webcam registration failed: {}")
+                            .replacen("{}", &error, 1),
+                    );
+                    self.vcam_diagnostics = virtual_webcam::diagnostics();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.vcam_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     fn virtual_webcam_toggle(&mut self, ui: &mut egui::Ui) {
@@ -458,28 +530,67 @@ impl App {
                 .color(theme::ON_SURFACE_VARIANT),
             );
         }
-        // Windows registration persists while the toggle is off (the
-        // device stays listed), so removal is offered either way.
+        // Windows: registration is machine-wide so Meet/OBS enumerate
+        // the device; it persists while the toggle is off (the device
+        // stays listed), so register/remove/diagnostics are offered
+        // either way. Diagnostics are read back from the registry,
+        // not from what the app intended to write.
         #[cfg(target_os = "windows")]
         {
-            if ui.button(self.i18n.t("Remove virtual webcam")).clicked() {
-                if self.virtual_webcam {
-                    self.set_virtual_webcam(false);
+            ui.horizontal_wrapped(|ui| {
+                let busy = self.vcam_rx.is_some();
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(self.i18n.t("Register virtual webcam for all apps")),
+                    )
+                    .clicked()
+                {
+                    self.start_vcam_registration();
                 }
-                self.vcam_remove_status = Some(match virtual_webcam::unregister() {
-                    Ok(()) => self
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(self.i18n.t("Remove virtual webcam")),
+                    )
+                    .clicked()
+                {
+                    if self.virtual_webcam {
+                        // Stop frames first; registration removal is
+                        // the action below (set_virtual_webcam(false)
+                        // does not unregister).
+                        self.virtual_webcam = false;
+                        config::set("virtual_webcam", false.into());
+                        if let Some(stream) = &self.stream {
+                            stream.set_virtual_webcam(false);
+                        }
+                    }
+                    let removed = self
                         .i18n
                         .t("Virtual webcam removed. Other apps will no longer list Camera Link.")
-                        .into(),
-                    Err(error) => self
-                        .i18n
-                        .t("Could not remove the virtual webcam: {}")
-                        .replacen("{}", &error, 1),
-                });
-            }
-            if let Some(status) = &self.vcam_remove_status {
+                        .to_string();
+                    self.start_vcam_action(move || {
+                        virtual_webcam::unregister().map(|()| removed.clone())
+                    });
+                }
+                if busy {
+                    ui.label(self.i18n.t("Waiting for administrator approval..."));
+                }
+            });
+            if let Some(status) = &self.vcam_status {
                 ui.label(egui::RichText::new(status).color(theme::ON_SURFACE_VARIANT));
             }
+            ui.label(
+                egui::RichText::new(self.i18n.t("Virtual webcam registration diagnostics:"))
+                    .color(theme::ON_SURFACE_VARIANT)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new(&self.vcam_diagnostics)
+                    .color(theme::ON_SURFACE_VARIANT)
+                    .monospace()
+                    .small(),
+            );
         }
     }
 
@@ -890,6 +1001,7 @@ impl eframe::App for App {
         self.i18n.poll();
         self.poll_obs_plugin();
         self.poll_connect();
+        self.poll_vcam();
         self.poll_adb_download();
         self.poll_auto_connect();
         self.check_update();
@@ -1736,6 +1848,18 @@ impl App {
                     self.disconnect();
                 }
             });
+            if self.stats.decoded_size != (0, 0) && self.stats.decoded_size != self.stats.frame_size
+            {
+                ui.colored_label(
+                        theme::WARNING,
+                        self.i18n
+                            .t("The phone announced {}x{} but sends {}x{} frames (rotation). The preview and virtual webcam correct the aspect ratio; if the picture is still stretched, restart Live on the phone.")
+                            .replacen("{}", &self.stats.frame_size.0.to_string(), 1)
+                            .replacen("{}", &self.stats.frame_size.1.to_string(), 1)
+                            .replacen("{}", &self.stats.decoded_size.0.to_string(), 1)
+                            .replacen("{}", &self.stats.decoded_size.1.to_string(), 1),
+                    );
+            }
             if let Some(error) = &self.audio_error {
                 ui.colored_label(theme::WARNING, self.i18n.t(error));
             }

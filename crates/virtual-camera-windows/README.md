@@ -63,9 +63,16 @@ app and the consuming process must run in the same Windows session
 ## Registration and signing
 
 The app is responsible for extracting the embedded DLL and registering
-it (per-user `HKCU\Software\Classes\CLSID\...` plus the DirectShow
-category avoids admin rights for most apps; some apps only enumerate
-machine-registered devices). The DLL is **unsigned** (no paid code
+it **system-wide**, like upstream softcam's elevated installer: the
+DirectShow system device enumerator Meet/OBS use does not list
+devices registered only per-user under `HKCU` (the 0.3.1 behaviour,
+which never appeared in other apps). The app relaunches itself
+elevated once (UAC) to extract the DLL to
+`%ProgramData%\Camera Link\vcam\` and call its `DllRegisterServer`,
+which writes `HKLM\Software\Classes\CLSID\...` plus the video input
+device category instance; a per-user registration remains only as a
+fallback when elevation is declined, with a warning in the UI. The
+DLL is **unsigned** (no paid code
 signing): most DirectShow consumers load it fine, but hardened apps
 that only load signed COM DLLs will not see the camera. OBS Virtual
 Camera with the Camera Link source remains the fallback there.

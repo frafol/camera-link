@@ -36,6 +36,13 @@ use std::time::{Duration, Instant};
 pub struct PreviewFrame {
     pub width: usize,
     pub height: usize,
+    /// Aspect the frame must be displayed at. Equals width/height
+    /// normally; after a phone rotation whose encoder kept sending
+    /// squeezed frames it is the announced Config size, so the
+    /// preview unsqueezes instead of stretching (see
+    /// `virtual_webcam::display_dims`).
+    pub display_width: usize,
+    pub display_height: usize,
     pub data: Vec<u8>,
 }
 
@@ -62,6 +69,10 @@ fn pack_plane(out: &mut Vec<u8>, plane: &[u8], stride: usize, width: usize, heig
 #[derive(Clone, Copy, Default)]
 pub struct Stats {
     pub frame_size: (u32, u32),
+    /// Size of the frames actually decoded. Differs from the
+    /// announced `frame_size` when the phone rotated but its encoder
+    /// kept the old orientation (Wi-Fi); shown in the UI then.
+    pub decoded_size: (u32, u32),
     /// Target frame rate announced by the phone in the Config packet.
     pub stream_fps: u8,
     pub frames_received: u64,
@@ -251,12 +262,15 @@ impl KeyframeThrottle {
 #[derive(Default)]
 struct PreviewStats {
     frames_decoded: u64,
+    decoded_size: (u32, u32),
     decode_errors: u64,
     preview_fps: f32,
 }
 
 enum PreviewMsg {
     Config {
+        width: u16,
+        height: u16,
         fps: u8,
         sps_pps: Vec<u8>,
     },
@@ -313,6 +327,8 @@ pub fn spawn(
         pool,
         awaiting_keyframe: true,
         stream_fps: 0,
+        announced: (0, 0),
+        mismatch_logged: (0, 0),
         last_convert: Instant::now() - Duration::from_secs(1),
         convert_interval: Duration::from_millis(33),
         last_drop_seen: 0,
@@ -499,6 +515,7 @@ impl Worker {
         self.stats.preview_dropped = self.preview_dropped.load(Ordering::Relaxed);
         if let Ok(preview) = self.preview_stats.lock() {
             self.stats.frames_decoded = preview.frames_decoded;
+            self.stats.decoded_size = preview.decoded_size;
             self.stats.decode_errors = preview.decode_errors;
             self.stats.preview_fps = preview.preview_fps;
         }
@@ -578,7 +595,12 @@ impl Worker {
                 self.send_bitrate_for_format();
                 // Configs are rare and must not be dropped: blocking here
                 // is bounded by one in-flight decode.
-                let _ = self.preview_tx.send(PreviewMsg::Config { fps, sps_pps });
+                let _ = self.preview_tx.send(PreviewMsg::Config {
+                    width,
+                    height,
+                    fps,
+                    sps_pps,
+                });
             }
             Packet::Frame { key, pts_us, data } => {
                 self.stats.frames_received += 1;
@@ -645,6 +667,11 @@ struct PreviewDecoder {
     /// hidden, or frames were dropped): deltas cannot be decoded alone.
     awaiting_keyframe: bool,
     stream_fps: u8,
+    /// Size announced by the last Config packet.
+    announced: (usize, usize),
+    /// Last decoded size logged as mismatching the announcement,
+    /// so the rotation diagnostic logs once per format, not per frame.
+    mismatch_logged: (usize, usize),
     last_convert: Instant,
     /// Current conversion cadence: the stream frame interval, doubled
     /// (up to 250 ms) while drops show decode cannot keep up, so
@@ -679,8 +706,17 @@ impl PreviewDecoder {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             };
             match message {
-                PreviewMsg::Config { fps, sps_pps } => {
+                PreviewMsg::Config {
+                    width,
+                    height,
+                    fps,
+                    sps_pps,
+                } => {
                     self.stream_fps = fps;
+                    self.announced = (width as usize, height as usize);
+                    self.mismatch_logged = (0, 0);
+                    self.vcam
+                        .set_announced_dims(width as usize, height as usize);
                     self.sps_pps = sps_pps;
                     // Note: OpenH264's num_threads option is documented
                     // by the crate as likely to segfault, and the phone
@@ -781,8 +817,27 @@ impl PreviewDecoder {
         let decoded = decoder.decode(&self.annexb);
         match &decoded {
             Ok(Some(yuv)) => {
+                let (decoded_w, decoded_h) = yuv.dimensions();
+                if (decoded_w, decoded_h) != self.announced
+                    && self.announced != (0, 0)
+                    && self.mismatch_logged != (decoded_w, decoded_h)
+                {
+                    // Evidence for the Wi-Fi rotation stretch: the
+                    // desktop transports (ADB and Wi-Fi share
+                    // run_companion) and preview/OBS/vcam all use
+                    // decoded dimensions, so a mismatch here means
+                    // the phone announced one format and encoded
+                    // another. Display aspect follows the
+                    // announcement (display_dims) to unsqueeze.
+                    self.mismatch_logged = (decoded_w, decoded_h);
+                    link_core::log(&format!(
+                        "video size mismatch: phone announced {}x{} but frames decode as {}x{}",
+                        self.announced.0, self.announced.1, decoded_w, decoded_h
+                    ));
+                }
                 if let Ok(mut stats) = self.stats.lock() {
                     stats.frames_decoded += 1;
+                    stats.decoded_size = (decoded_w as u32, decoded_h as u32);
                 }
                 if self.vcam.enabled() {
                     let (w, h) = yuv.dimensions();
@@ -849,9 +904,21 @@ impl PreviewDecoder {
         } else {
             convert_rgb(yuv, self.stream_fps, &mut data)
         };
+        let (display_width, display_height) =
+            crate::virtual_webcam::display_dims(self.announced, (width, height));
+        // Only the aspect matters for display; when no correction
+        // applies keep the (possibly downscaled) output size.
+        let (display_width, display_height) = if (display_width, display_height) == (width, height)
+        {
+            (out_w, out_h)
+        } else {
+            (display_width, display_height)
+        };
         let frame = PreviewFrame {
             width: out_w,
             height: out_h,
+            display_width,
+            display_height,
             data,
         };
         if let Ok(mut slot) = self.preview_slot.lock() {
@@ -1124,6 +1191,8 @@ mod tests {
                 PreviewFrame {
                     width: 1,
                     height: 1,
+                    display_width: 1,
+                    display_height: 1,
                     data: vec![0],
                 },
             );
