@@ -321,6 +321,7 @@ pub struct VirtualWebcam {
     /// when, so `tick()` can keep frames flowing while the phone
     /// encoder restarts on rotation instead of the consumer seeing
     /// the device stall and dropping it.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     last_frame: Vec<u8>,
     last_sent: Option<std::time::Instant>,
 }
