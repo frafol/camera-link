@@ -1,11 +1,15 @@
 //! ADB transport (the only transport).
 //!
 //! Runs `adb forward tcp:<port> tcp:<port>` (the companion server lives on
-//! the phone) and connects to the phone's
-//! loopback companion WebSocket (`/companion`, no token: the server binds
-//! 127.0.0.1 only and is reachable solely through the cable). Requires USB
+//! the phone) and connects to the phone's loopback companion WebSocket
+//! (`/companion`). The handshake authenticates this computer (see
+//! [`crate::pairing`]): the 6-digit code shown on the phone in LIVE
+//! USB mode on first pairing, then the trusted token the phone
+//! issued for this device id. Older phones ignore the pairing
+//! headers and connect with no code, as before. Requires USB
 //! debugging enabled on the phone and the debugging prompt accepted.
 
+use crate::pairing::{self, PairingIdentity};
 use crate::{LinkEvent, LinkSession, TransportKind};
 use link_protocol::{decode_packet, Packet};
 use std::io::{Read, Write};
@@ -62,11 +66,11 @@ pub fn adb_available() -> bool {
 /// normal operation.
 pub const EVENT_QUEUE_CAPACITY: usize = 180;
 
-pub fn connect(port: u16) -> Result<LinkSession, String> {
+pub fn connect(port: u16, identity: PairingIdentity) -> Result<LinkSession, String> {
     let (event_tx, event_rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
     let (control_tx, control_rx) = mpsc::channel::<Packet>();
     let worker = std::thread::spawn(move || {
-        if let Err(error) = run(port, &event_tx, &control_rx) {
+        if let Err(error) = run(port, &identity, &event_tx, &control_rx) {
             let _ = event_tx.send(LinkEvent::Error(error));
         }
     });
@@ -79,6 +83,7 @@ pub fn connect(port: u16) -> Result<LinkSession, String> {
 
 fn run(
     port: u16,
+    identity: &PairingIdentity,
     events: &mpsc::SyncSender<LinkEvent>,
     control: &mpsc::Receiver<Packet>,
 ) -> Result<(), String> {
@@ -102,6 +107,7 @@ fn run(
     let result = run_companion(
         "127.0.0.1",
         port,
+        identity,
         None,
         TransportKind::Adb,
         "Android phone (ADB)",
@@ -180,14 +186,37 @@ fn send_packet(events: &mpsc::SyncSender<LinkEvent>, packet: Packet) -> bool {
     }
 }
 
-/// Shared companion WebSocket client for ADB (loopback, no code) and
-/// Wi-Fi (LAN address of the phone's integrated Live server, pairing
-/// code header). Same packet protocol either way.
+/// Routes one decoded phone packet: a pairing token becomes its own
+/// event for the app to store (it is never forwarded as a stream
+/// packet, so it cannot leak towards OBS), everything else goes
+/// through the bounded packet queue. Returns false when the
+/// consumer is gone.
+fn dispatch_packet(events: &mpsc::SyncSender<LinkEvent>, packet: Packet) -> bool {
+    match packet {
+        Packet::PairingToken(token) => {
+            crate::log("pairing token received from phone");
+            events.send(LinkEvent::PairingToken(token)).is_ok()
+        }
+        Packet::Unknown(link_protocol::PACKET_PAIRING_TOKEN, _) => {
+            // Malformed token payload (see link-protocol): ignore it
+            // and keep streaming; the next connect asks for the code.
+            crate::log("ignored malformed pairing token packet from phone");
+            true
+        }
+        packet => send_packet(events, packet),
+    }
+}
+
+/// Shared companion WebSocket client for ADB (loopback, pairing
+/// code/token headers) and Wi-Fi (LAN address of the phone's
+/// integrated Live server, pairing code headers). Same packet
+/// protocol either way. No `Origin` header is ever sent.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_companion(
     host: &str,
     port: u16,
-    pairing_code: Option<&str>,
+    identity: &PairingIdentity,
+    legacy_wifi_code: Option<&str>,
     kind: TransportKind,
     device_name: &str,
     events: &mpsc::SyncSender<LinkEvent>,
@@ -204,12 +233,10 @@ pub(crate) fn run_companion(
     let key_bytes = websocket_key_bytes();
     let key = base64_encode(&key_bytes);
     let expected_accept = websocket_accept(&key);
-    let pairing_header = pairing_code
-        .map(|code| format!("X-Pairing-Code: {code}\r\n"))
-        .unwrap_or_default();
+    let pairing_headers = pairing::handshake_headers(identity, legacy_wifi_code);
     let handshake = format!(
         "GET /companion HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n\
-         Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{pairing_header}\r\n"
+         Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{pairing_headers}\r\n"
     );
     stream
         .write_all(handshake.as_bytes())
@@ -248,18 +275,28 @@ pub(crate) fn run_companion(
         if let Some(pos) = find(&buffer, b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buffer[..pos]).into_owned();
             let status_line = head.lines().next().unwrap_or("");
-            if !status_line
+            let status: Option<u16> = status_line
                 .split_whitespace()
                 .nth(1)
-                .is_some_and(|code| code == "101")
-            {
+                .and_then(|code| code.parse().ok());
+            if status != Some(101) {
+                // Read the rejection body: pairing failures carry
+                // their reason there (pairing_required /
+                // pairing_wrong_code / pairing_locked).
+                let body = read_rejection_body(&mut stream, &head, &buffer[pos + 4..], deadline);
                 if kind == TransportKind::Wifi
-                    && status_line.split_whitespace().nth(1) == Some("403")
+                    && matches!(status, Some(401) | Some(403))
+                    && !body.contains("pairing_locked")
                 {
                     return Err(
-                        "pairing code rejected by the phone: check the 6-digit code shown in LIVE Wi-Fi mode"
+                        "Pairing code rejected by the phone: check the 6-digit code shown in LIVE Wi-Fi mode."
                             .into(),
                     );
+                }
+                if let Some(message) =
+                    status.and_then(|code| pairing::handshake_rejection_message(code, &body))
+                {
+                    return Err(message.into());
                 }
                 return Err(format!("companion handshake rejected: {status_line}"));
             }
@@ -286,37 +323,11 @@ pub(crate) fn run_companion(
     });
 
     loop {
-        loop {
-            match control.try_recv() {
-                Ok(packet) => {
-                    // Client frames must be masked; a zero mask key keeps this simple
-                    // while staying RFC-compliant.
-                    let payload = link_protocol::encode_packet(&packet);
-                    let frame = encode_client_frame(&payload);
-                    if stream.write_all(&frame).is_err() {
-                        let _ =
-                            events.send(LinkEvent::Disconnected("connection write failed".into()));
-                        return Ok(());
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
-                Err(mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) => {
-                let _ = events.send(LinkEvent::Disconnected("phone closed the stream".into()));
-                return Ok(());
-            }
-            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => {
-                let _ = events.send(LinkEvent::Disconnected(format!("ADB read failed: {e}")));
-                return Ok(());
-            }
-        }
+        // Frames already buffered are dispatched before blocking on
+        // the next read: the pairing token (and possibly the first
+        // config) can arrive in the same TCP segment as the 101
+        // response, and must not wait for further traffic that may
+        // not come until transmission starts.
         // Offset-based consumption: draining the front memmoved the whole
         // remaining backlog for every frame.
         let mut offset = 0usize;
@@ -355,7 +366,7 @@ pub(crate) fn run_companion(
                         }
                         match decode_packet(payload) {
                             Ok(packet) => {
-                                if !send_packet(events, packet) {
+                                if !dispatch_packet(events, packet) {
                                     return Ok(());
                                 }
                             }
@@ -383,7 +394,7 @@ pub(crate) fn run_companion(
                         fragment_open = false;
                         match decode_packet(&fragmented) {
                             Ok(packet) => {
-                                if !send_packet(events, packet) {
+                                if !dispatch_packet(events, packet) {
                                     return Ok(());
                                 }
                             }
@@ -402,7 +413,74 @@ pub(crate) fn run_companion(
         if offset > 0 {
             buffer.drain(..offset);
         }
+        loop {
+            match control.try_recv() {
+                Ok(packet) => {
+                    // Client frames must be masked; a zero mask key keeps this simple
+                    // while staying RFC-compliant.
+                    let payload = link_protocol::encode_packet(&packet);
+                    let frame = encode_client_frame(&payload);
+                    if stream.write_all(&frame).is_err() {
+                        let _ =
+                            events.send(LinkEvent::Disconnected("connection write failed".into()));
+                        return Ok(());
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                let _ = events.send(LinkEvent::Disconnected("phone closed the stream".into()));
+                return Ok(());
+            }
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => {
+                let _ = events.send(LinkEvent::Disconnected(format!("ADB read failed: {e}")));
+                return Ok(());
+            }
+        }
     }
+}
+
+/// Reads the body of a rejected handshake response (already-buffered
+/// bytes first, then the socket) up to its `Content-Length`, capped
+/// at 16 KiB. Without a content length only the buffered bytes are
+/// used, so a keep-alive phone cannot stall the error path. The
+/// body is only scanned for the known pairing reason strings; it is
+/// never shown to the user or logged.
+fn read_rejection_body(
+    stream: &mut TcpStream,
+    head: &str,
+    buffered: &[u8],
+    deadline: Instant,
+) -> String {
+    let content_length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    let wanted = content_length.unwrap_or(0).min(16 * 1024);
+    let mut body: Vec<u8> = buffered.iter().copied().take(16 * 1024).collect();
+    let mut chunk = [0u8; 4096];
+    while body.len() < wanted && Instant::now() < deadline {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => body.extend_from_slice(&chunk[..read]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 /// 16 random bytes for Sec-WebSocket-Key (RFC 6455), from time/pid entropy.
@@ -709,5 +787,148 @@ mod tests {
         assert_eq!(frame[1] & 0x80, 0x80);
         assert_eq!(&frame[2..6], &[0, 0, 0, 0]);
         assert_eq!(&frame[6..], b"ping");
+    }
+
+    #[test]
+    fn pairing_token_packet_becomes_its_own_event() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let token = "AbC-123_xYzAbC-123_xYz";
+        assert!(dispatch_packet(&tx, Packet::PairingToken(token.into())));
+        match rx.try_recv().unwrap() {
+            LinkEvent::PairingToken(received) => assert_eq!(received, token),
+            other => panic!("expected PairingToken event, got {other:?}"),
+        }
+        // Malformed token packet: ignored, no event, stream continues.
+        assert!(dispatch_packet(
+            &tx,
+            Packet::Unknown(link_protocol::PACKET_PAIRING_TOKEN, vec![1, 2])
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// One-shot mock phone: reads the handshake request, hands it to
+    /// the test through the returned receiver, then writes `reply`
+    /// (computed from the request, e.g. for the accept key).
+    fn mock_phone(
+        reply: impl FnOnce(&str) -> Vec<u8> + Send + 'static,
+    ) -> (u16, mpsc::Receiver<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while find(&request, b"\r\n\r\n").is_none() {
+                let read = socket.read(&mut chunk).unwrap();
+                assert!(read > 0, "client closed during handshake");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let _ = tx.send(request.clone());
+            let _ = socket.write_all(&reply(&request));
+            // Give the client a moment to read before closing.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        (port, rx)
+    }
+
+    fn test_identity(auth: crate::pairing::PairingAuth) -> PairingIdentity {
+        PairingIdentity {
+            device_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+            device_name: "Test-PC".into(),
+            auth,
+        }
+    }
+
+    #[test]
+    fn handshake_sends_pairing_headers_and_maps_401_body() {
+        // Body split across the header boundary: the reason must
+        // still be read (Content-Length) and mapped.
+        let (port, request_rx) = mock_phone(|_| {
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 18\r\n\r\npairing_wrong_code".to_vec()
+        });
+        let (event_tx, _event_rx) = mpsc::sync_channel(4);
+        let (_control_tx, control_rx) = mpsc::channel::<Packet>();
+        let error = run_companion(
+            "127.0.0.1",
+            port,
+            &test_identity(crate::pairing::PairingAuth::Code("123456".into())),
+            None,
+            TransportKind::Adb,
+            "Android phone (ADB)",
+            &event_tx,
+            &control_rx,
+        )
+        .unwrap_err();
+        assert_eq!(error, crate::pairing::PAIRING_WRONG_CODE_MESSAGE);
+        let request = request_rx.recv().unwrap();
+        assert!(
+            request.starts_with("GET /companion HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains("X-Camera-Link-Code: 123456\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains("X-Camera-Link-Device: 123e4567-e89b-42d3-a456-426614174000\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains("X-Camera-Link-Device-Name: Test-PC\r\n"),
+            "{request}"
+        );
+        assert!(
+            !request.to_ascii_lowercase().contains("origin:"),
+            "Origin must never be sent: {request}"
+        );
+    }
+
+    #[test]
+    fn successful_code_handshake_receives_the_token_packet() {
+        let token = "AbC-123_xYzAbC-123_xYz";
+        let (port, _request_rx) = mock_phone(move |request| {
+            let key = request
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap()
+                .trim();
+            let mut reply = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                websocket_accept(key)
+            )
+            .into_bytes();
+            // First binary packet: [22][token UTF-8].
+            let mut payload = vec![link_protocol::PACKET_PAIRING_TOKEN];
+            payload.extend_from_slice(token.as_bytes());
+            reply.push(0x82);
+            reply.push(payload.len() as u8);
+            reply.extend_from_slice(&payload);
+            reply
+        });
+        let (event_tx, event_rx) = mpsc::sync_channel(4);
+        let (_control_tx, control_rx) = mpsc::channel::<Packet>();
+        run_companion(
+            "127.0.0.1",
+            port,
+            &test_identity(crate::pairing::PairingAuth::Code("123456".into())),
+            None,
+            TransportKind::Adb,
+            "Android phone (ADB)",
+            &event_tx,
+            &control_rx,
+        )
+        .unwrap();
+        match event_rx.recv().unwrap() {
+            LinkEvent::Connected { .. } => {}
+            other => panic!("expected Connected first, got {other:?}"),
+        }
+        match event_rx.recv().unwrap() {
+            LinkEvent::PairingToken(received) => assert_eq!(received, token),
+            other => panic!("expected PairingToken, got {other:?}"),
+        }
     }
 }

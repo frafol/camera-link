@@ -1,11 +1,13 @@
 //! Transport between Camera Link desktop and the Camera Android app.
 //!
 //! Two transports to the phone companion WebSocket server: ADB
-//! (`adb forward` to loopback, USB debugging required) and Wi-Fi (the
-//! phone's integrated Live Wi-Fi server on the LAN, pairing code required,
-//! no ADB pairing involved).
+//! (`adb forward` to loopback, USB debugging required, pairing code
+//! on first connect and a trusted token after that - see
+//! [`pairing`]) and Wi-Fi (the phone's integrated Live Wi-Fi server
+//! on the LAN, pairing code required, no ADB pairing involved).
 
 pub mod adb;
+pub mod pairing;
 pub mod update;
 pub mod wifi;
 
@@ -54,15 +56,36 @@ impl TransportKind {
     }
 }
 
-#[derive(Debug)]
 pub enum LinkEvent {
     Connected {
         kind: TransportKind,
         device_name: String,
     },
     Packet(Packet),
+    /// Trusted-device token issued by the phone after a successful
+    /// pairing-code handshake. The app stores it in its local config
+    /// and authenticates with it from then on. Never logged, never
+    /// republished towards OBS.
+    PairingToken(String),
     Disconnected(String),
     Error(String),
+}
+
+// Manual Debug: the pairing token must never reach a log line.
+impl std::fmt::Debug for LinkEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connected { kind, device_name } => f
+                .debug_struct("Connected")
+                .field("kind", kind)
+                .field("device_name", device_name)
+                .finish(),
+            Self::Packet(packet) => f.debug_tuple("Packet").field(packet).finish(),
+            Self::PairingToken(_) => f.write_str("PairingToken(<redacted>)"),
+            Self::Disconnected(reason) => f.debug_tuple("Disconnected").field(reason).finish(),
+            Self::Error(error) => f.debug_tuple("Error").field(error).finish(),
+        }
+    }
 }
 
 /// A running transport: packets arrive on `events`, control packets are sent

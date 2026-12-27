@@ -33,6 +33,23 @@ Packets (see `crates/link-protocol`):
   decides mono/stereo.
 - Desktop→phone control: hello `[16]`, request keyframe `[17]`, set bitrate
   `[18]`, set audio enabled `[21][0|1]`.
+- Pairing token `[22][token UTF-8 base64url]`: phone→desktop only, first
+  packet after a successful pairing-code handshake (below). Never
+  republished towards OBS and never logged.
+
+USB pairing: the `/companion` handshake carries `X-Camera-Link-Code`
+(first pairing, the 6-digit code shown on the phone in LIVE USB mode) or
+`X-Camera-Link-Token` (trusted computer), plus `X-Camera-Link-Device`
+(stable persisted UUID) and `X-Camera-Link-Device-Name` (hostname). No
+`Origin` header is ever sent (the phone rejects browser origins with
+403). Missing/wrong auth is 401 (`pairing_required` /
+`pairing_wrong_code`), repeated wrong codes lock pairing with 429
+(`pairing_locked`). The issued token is stored in the local config
+(owner-only permissions where the platform allows) and used by manual
+connect and silent auto-connect; a pairing rejection stops auto-connect
+retries and is surfaced when the window opens. Settings → Forget pairing
+deletes token and device id. Older phones ignore the headers and connect
+with no code.
 
 Audio is **on by default** in the desktop app. The UI toggle sends
 `SetAudioEnabled` on connect and on every change; turning it off stops the
