@@ -261,7 +261,11 @@ impl Video {
     }
 
     pub fn submit(&mut self, ctx: &egui::Context, frame: PreviewFrame) {
-        self.size = Some([frame.width, frame.height]);
+        // Display aspect, not texture size: after a rotation the
+        // announced aspect unsqueezes frames the phone encoded in
+        // the old orientation. The GPU upload still uses the real
+        // frame dimensions.
+        self.size = Some([frame.display_width, frame.display_height]);
         if let Some(gpu) = &self.gpu {
             if let Some(stale) = lock(gpu).pending.replace(frame) {
                 recycle(&self.pool, stale);

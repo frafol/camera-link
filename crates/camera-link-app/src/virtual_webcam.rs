@@ -8,17 +8,28 @@
 //!   runs sudo silently.
 //! - Windows: a real DirectShow source filter ("Camera Link", softcam
 //!   based, in `crates/virtual-camera-windows`). The filter DLL is
-//!   compiled by `build.rs`, embedded in this executable, and on
-//!   enable extracted to `%LOCALAPPDATA%\Camera Link\vcam\` and
-//!   registered per-user under `HKCU\Software\Classes` (no admin
-//!   rights needed). The app then loads that same DLL and pushes
-//!   BGR24 frames through its sender exports (`scCreateCamera` /
-//!   `scSendFrame`). DirectShow apps (Google Meet in Chrome, OBS,
-//!   Zoom, ...) can select "Camera Link"; the Windows Camera app uses
-//!   Media Foundation and does not list DirectShow filters, so it
-//!   never shows there. Disabling stops the frames but keeps the
-//!   registration (the device stays listed and shows a dark/black
-//!   picture); `unregister()` removes it.
+//!   compiled by `build.rs` and embedded in this executable.
+//!   Registration must be machine-wide (`HKLM\Software\Classes`, via
+//!   the DLL's own `DllRegisterServer`, exactly like upstream
+//!   softcam's elevated installer): the DirectShow system device
+//!   enumerator that Meet/OBS use does not list devices registered
+//!   only per-user under `HKCU`, which is why the 0.3.1 per-user
+//!   registration never appeared in other apps. So the first enable
+//!   (or the explicit register button) relaunches this executable
+//!   elevated once (UAC) to extract the DLL to
+//!   `%ProgramData%\Camera Link\vcam\` and register it system-wide;
+//!   later enables reuse that registration without a prompt. If the
+//!   user declines elevation, a per-user `HKCU` registration is kept
+//!   as a fallback and the diagnostics say plainly that most apps
+//!   will not list it. The app then loads the registered DLL and
+//!   pushes BGR24 frames through its sender exports
+//!   (`scCreateCamera` / `scSendFrame`). DirectShow apps (Google Meet
+//!   in Chrome, OBS, Zoom, ...) can select "Camera Link"; the Windows
+//!   Camera app uses Media Foundation and does not list DirectShow
+//!   filters, so it never shows there. Disabling stops the frames
+//!   but keeps the registration (the device stays listed and shows a
+//!   dark/black picture); `unregister()` removes it (elevated when a
+//!   machine registration exists).
 //! - macOS: not available. A CoreMediaIO system extension would need
 //!   Apple Developer ID signing/notarization, which this project does
 //!   not use; the status points to the OBS Virtual Camera fallback.
@@ -91,6 +102,35 @@ fn capped_dims(width: usize, height: usize) -> (usize, usize) {
     (round4(width as f64 * scale), round4(height as f64 * scale))
 }
 
+/// Display size for a decoded frame, given the size the phone
+/// announced in its Config packet. Normally the decoded size. When
+/// the announced and decoded orientations disagree (one landscape,
+/// one portrait) the phone rotated but its encoder kept sending
+/// frames squeezed into the old orientation (seen over Wi-Fi, where
+/// the Live encoder is not restarted on rotation the way the ADB
+/// path restarts it): displaying at the announced aspect ratio
+/// unsqueezes the picture instead of showing it stretched. Same-
+/// orientation size differences (e.g. announced 4K, decoded 1080p)
+/// keep the decoded size.
+#[allow(dead_code)] // Windows sender + preview + tests
+pub fn display_dims(
+    announced: (usize, usize),
+    decoded: (usize, usize),
+) -> (usize, usize) {
+    let (aw, ah) = announced;
+    let (dw, dh) = decoded;
+    if aw == 0 || ah == 0 || dw == 0 || dh == 0 {
+        return decoded;
+    }
+    let announced_landscape = aw > ah;
+    let decoded_landscape = dw > dh;
+    if announced_landscape != decoded_landscape && aw != ah && dw != dh {
+        announced
+    } else {
+        decoded
+    }
+}
+
 /// Converts one I420 frame to the packed BGR24 the softcam sender
 /// expects: blue first, top row first, tightly packed
 /// (`dst_width * dst_height * 3` bytes, no row padding; the filter
@@ -153,6 +193,10 @@ fn placeholder_bgr24(width: usize, height: usize) -> Vec<u8> {
 
 pub struct VirtualWebcam {
     enabled: bool,
+    /// Size announced by the phone's Config packet, for the
+    /// rotation aspect correction in `display_dims`.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    announced: (usize, usize),
     // Live per-frame status, owned by the decoder thread. The UI shows
     // `platform_status()` next to the toggle; surfacing this live value
     // would need a channel back to the UI thread, so it is write-only
@@ -182,6 +226,7 @@ impl VirtualWebcam {
     pub fn new() -> Self {
         Self {
             enabled: false,
+            announced: (0, 0),
             status: String::new(),
             buffer: Vec::new(),
             #[cfg(target_os = "linux")]
@@ -199,6 +244,11 @@ impl VirtualWebcam {
         self.enabled
     }
 
+    /// Records the size from the phone's Config packet.
+    pub fn set_announced_dims(&mut self, width: usize, height: usize) {
+        self.announced = (width, height);
+    }
+
     /// Platform status shown next to the toggle, before/without frames.
     /// The Windows text doubles as an i18n key in `main.rs`.
     pub fn platform_status() -> &'static str {
@@ -208,7 +258,7 @@ impl VirtualWebcam {
         }
         #[cfg(target_os = "windows")]
         {
-            "Windows: \"Camera Link\" is registered for your user account (no administrator rights needed) and appears as a webcam in DirectShow apps such as Google Meet in Chrome and OBS. While enabled but not streaming, other apps see a dark placeholder. The Windows Camera app uses Media Foundation and does not list DirectShow cameras, so it will not appear there. Turning the toggle off stops the frames but keeps the device registered."
+            "Windows: \"Camera Link\" is registered system-wide so DirectShow apps such as Google Meet in Chrome and OBS list it as a webcam; Windows asks for administrator approval once, when it is first registered (or after an update). While enabled but not streaming, other apps see a dark placeholder. The Windows Camera app uses Media Foundation and does not list DirectShow cameras, so it will not appear there. Turning the toggle off stops the frames but keeps the device registered."
         }
         #[cfg(target_os = "macos")]
         {
@@ -229,7 +279,7 @@ impl VirtualWebcam {
                 self.device_format = (0, 0);
             }
             // Windows: dropping the sender deletes the camera instance
-            // and stops the frames. The per-user registration stays,
+            // and stops the frames. The registration stays,
             // so the device remains listed (dark/black picture) until
             // the user removes it with the unregister button.
             #[cfg(target_os = "windows")]
@@ -291,7 +341,11 @@ impl VirtualWebcam {
                 // retries. Do not retry registry/DLL work per frame.
                 return;
             };
-            let (dst_width, dst_height) = capped_dims(width, height);
+            // Rotation correction: if the phone announced the other
+            // orientation, scale to the announced aspect so the
+            // picture is not squeezed (see display_dims).
+            let (disp_w, disp_h) = display_dims(self.announced, (width, height));
+            let (dst_width, dst_height) = capped_dims(disp_w, disp_h);
             if let Err(error) = sender.ensure_camera(dst_width, dst_height) {
                 self.status = format!("Virtual webcam failed: {error}");
                 self.sender = None;
@@ -353,11 +407,62 @@ impl VirtualWebcam {
     }
 }
 
-/// Removes the per-user Windows registration (and tries to delete the
-/// extracted DLL), so other apps stop listing "Camera Link". Safe to
-/// call when nothing is registered. The DLL file may stay behind if
-/// another app currently has it loaded; the registry removal is what
-/// unlists the device.
+/// Registers the Windows virtual webcam system-wide (elevated helper,
+/// one UAC prompt) when the machine registration is missing or stale,
+/// and verifies the result by reading `HKLM` back: that hive, not
+/// `HKCU`, is what other apps enumerate, so a per-user read-back
+/// alone must never be reported as success. Safe to call when
+/// already registered (no prompt then). Returns a status note.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn ensure_registered() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_vcam::ensure_registered(true).map(|(_path, note)| note)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("virtual webcam registration only exists on Windows".into())
+    }
+}
+
+/// Human-readable registration diagnostics for the UI: which hives
+/// hold the registration, the registered DLL path and whether it
+/// exists, this build's architecture, and the category instance
+/// values enumeration reads. Read fresh from the registry, never
+/// from what the app intended to write.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn diagnostics() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        windows_vcam::diagnostics()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::new()
+    }
+}
+
+/// Entry point for the elevated helper instance of this executable
+/// (`--vcam-register-system` / `--vcam-unregister-system`): performs
+/// the machine-wide registration change and returns the process exit
+/// code. `None` for a normal GUI launch.
+pub fn helper_exit_code() -> Option<i32> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_vcam::helper_exit_code()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Removes the Windows registration (machine-wide via the elevated
+/// helper when present, plus any per-user registration) and tries to
+/// delete the extracted DLLs, so other apps stop listing
+/// "Camera Link". Safe to call when nothing is registered. A DLL
+/// file may stay behind if another app currently has it loaded; the
+/// registry removal is what unlists the device.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn unregister() -> Result<(), String> {
     #[cfg(target_os = "windows")]
@@ -432,9 +537,10 @@ mod linux {
 #[cfg(target_os = "windows")]
 mod windows_vcam {
     //! Windows runtime: extract the embedded DirectShow filter DLL,
-    //! register it per-user, load it and push frames through the
-    //! softcam sender exports. Raw advapi32/kernel32 FFI, no extra
-    //! dependencies (same style as the tray/platform code).
+    //! register it system-wide (elevated helper; per-user fallback),
+    //! load it and push frames through the softcam sender exports.
+    //! Raw advapi32/kernel32/shell32 FFI, no extra dependencies
+    //! (same style as the tray/platform code).
     use std::ffi::c_void;
     use std::path::PathBuf;
 
@@ -480,21 +586,15 @@ mod windows_vcam {
         /// at placeholder size and sends a dark placeholder frame.
         /// Returns the sender and an honest status note.
         pub fn start() -> Result<(Self, String), String> {
-            let (dll_path, warning) = extract_dll()?;
-            // `register` only fails on the values enumeration needs;
-            // a FilterData failure comes back as a warning instead.
-            let filter_data_warning = register(&dll_path)?;
+            // No elevation from here: the UI toggle / register button
+            // runs the elevated registration in context. This path
+            // reuses the machine registration when present and falls
+            // back to per-user (with a warning in the note) when not,
+            // so frames still flow to any app that does list it.
+            let (dll_path, note) = ensure_registered(false)?;
             let mut sender = Self::load(&dll_path)?;
             sender.ensure_camera(PLACEHOLDER_DIMS.0, PLACEHOLDER_DIMS.1)?;
             sender.send_placeholder();
-            let mut note = format!(
-                "Virtual webcam \"{VCAM_FRIENDLY_NAME}\" registered for this user ({}); \
-                 select it in Meet, OBS or another DirectShow app.",
-                dll_path.display()
-            );
-            for warning in [warning, filter_data_warning].into_iter().flatten() {
-                note = format!("{warning} {note}");
-            }
             Ok((sender, note))
         }
 
@@ -606,6 +706,7 @@ mod windows_vcam {
     }
 
     /// `%LOCALAPPDATA%\Camera Link\vcam\camera_link_vcam.dll`
+    /// (per-user fallback registration).
     fn dll_path() -> Result<PathBuf, String> {
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .ok_or("LOCALAPPDATA is not set, cannot place the virtual webcam DLL.")?;
@@ -615,17 +716,31 @@ mod windows_vcam {
             .join("camera_link_vcam.dll"))
     }
 
+    /// `%ProgramData%\Camera Link\vcam\camera_link_vcam.dll`
+    /// (machine registration). A machine-registered DLL must live
+    /// somewhere every consumer process can read, including sandboxed
+    /// browser capture processes that cannot read another profile
+    /// directory; ProgramData is that place, and only the elevated
+    /// helper writes there.
+    fn system_dll_path() -> Result<PathBuf, String> {
+        let program_data = std::env::var_os("ProgramData")
+            .ok_or("ProgramData is not set, cannot place the virtual webcam DLL.")?;
+        Ok(PathBuf::from(program_data)
+            .join("Camera Link")
+            .join("vcam")
+            .join("camera_link_vcam.dll"))
+    }
+
     /// Writes the embedded DLL to disk when the file on disk differs
     /// (exact byte comparison; the DLL is small). Returns the path
     /// and an optional warning when an in-use old DLL could not be
     /// replaced and is kept instead.
-    fn extract_dll() -> Result<(PathBuf, Option<String>), String> {
+    fn extract_dll_to(path: PathBuf) -> Result<(PathBuf, Option<String>), String> {
         if EMBEDDED_DLL.is_empty() {
             return Err("this build does not embed the virtual webcam filter DLL \
                  (CAMERA_LINK_VCAM_DLL was an empty placeholder)."
                 .into());
         }
-        let path = dll_path()?;
         if let Ok(existing) = std::fs::read(&path) {
             if existing == EMBEDDED_DLL {
                 return Ok((path, None));
@@ -660,9 +775,12 @@ mod windows_vcam {
         }
     }
 
-    // --- Registry (advapi32, HKCU only: no administrator rights) ---
+    // --- Registry (advapi32). HKLM is the hive device enumeration
+    // reads; writing it needs the elevated helper. HKCU is only a
+    // fallback. ---
 
     const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
+    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const KEY_SET_VALUE: u32 = 0x0002;
     const KEY_CREATE_SUB_KEY: u32 = 0x0004;
@@ -727,12 +845,20 @@ mod windows_vcam {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn create_key(sub_key: &str) -> Result<RegKey, String> {
+    fn hive_name(hive: *mut c_void) -> &'static str {
+        if hive == HKEY_LOCAL_MACHINE {
+            "HKLM"
+        } else {
+            "HKCU"
+        }
+    }
+
+    fn create_key(hive: *mut c_void, sub_key: &str) -> Result<RegKey, String> {
         let wide = wide(sub_key);
         let mut key: *mut c_void = std::ptr::null_mut();
         let status = unsafe {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                hive,
                 wide.as_ptr(),
                 0,
                 std::ptr::null_mut(),
@@ -745,7 +871,8 @@ mod windows_vcam {
         };
         if status != ERROR_SUCCESS {
             return Err(format!(
-                "creating registry key HKCU\\{sub_key} failed (error {status})."
+                "creating registry key {}\\{sub_key} failed (error {status}).",
+                hive_name(hive)
             ));
         }
         Ok(RegKey(key))
@@ -874,6 +1001,39 @@ mod windows_vcam {
             buffer.pop();
         }
         Some(String::from_utf16_lossy(&buffer))
+    }
+
+    fn open_key(hive: *mut c_void, sub_key: &str) -> Option<RegKey> {
+        let wide = wide(sub_key);
+        let mut key: *mut c_void = std::ptr::null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(hive, wide.as_ptr(), 0, KEY_QUERY_VALUE, &mut key)
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        Some(RegKey(key))
+    }
+
+    /// Length of a binary value, without reading it (diagnostics).
+    fn query_binary_len(key: &RegKey, name: &str) -> Option<u32> {
+        let wide_name = wide(name);
+        let mut value_type = 0u32;
+        let mut len = 0u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                wide_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if status != ERROR_SUCCESS || value_type != REG_BINARY {
+            return None;
+        }
+        Some(len)
     }
 
     // --- FilterData via COM (ole32, raw FFI) ---
@@ -1085,24 +1245,28 @@ mod windows_vcam {
         Ok(bytes)
     }
 
-    /// Per-user registration, then read-back verification of every
-    /// value written. Equivalent to what the filter's
-    /// `DllRegisterServer` + device-category registration would do,
-    /// but under HKCU so no elevation is needed. The binary
-    /// `FilterData` value is best-effort: failing to generate or
-    /// write it returns a warning string for the status note
-    /// instead of failing the registration.
-    fn register(dll_path: &std::path::Path) -> Result<Option<String>, String> {
+    /// Registration in one hive, then read-back verification of
+    /// every value written. Equivalent to what the filter's
+    /// `DllRegisterServer` + device-category registration writes;
+    /// used directly for the per-user fallback and as the elevated
+    /// helper's fallback when `DllRegisterServer` itself fails. The
+    /// binary `FilterData` value is best-effort: failing to generate
+    /// or write it returns a warning string instead of failing the
+    /// registration.
+    fn register_in_hive(
+        hive: *mut c_void,
+        dll_path: &std::path::Path,
+    ) -> Result<Option<String>, String> {
         let dll = dll_path.to_string_lossy().into_owned();
 
-        let clsid = create_key(&clsid_key())?;
+        let clsid = create_key(hive, &clsid_key())?;
         set_string(&clsid, None, VCAM_FRIENDLY_NAME)?;
 
-        let inproc = create_key(&inproc_server_key())?;
+        let inproc = create_key(hive, &inproc_server_key())?;
         set_string(&inproc, None, &dll)?;
         set_string(&inproc, Some("ThreadingModel"), "Both")?;
 
-        let instance = create_key(&category_instance_key())?;
+        let instance = create_key(hive, &category_instance_key())?;
         set_string(&instance, Some("CLSID"), VCAM_CLSID)?;
         set_string(&instance, Some("FriendlyName"), VCAM_FRIENDLY_NAME)?;
         set_string(&instance, Some("DevicePath"), VCAM_FRIENDLY_NAME)?;
@@ -1118,8 +1282,9 @@ mod windows_vcam {
             )),
         };
 
-        // Verify by reading back: a half-written registration would
-        // list a device that fails to open in every other app.
+        // Verify by reading back from the same hive: a half-written
+        // registration would list a device that fails to open in
+        // every other app.
         let checks = [
             (query_string(&inproc, None), dll.clone(), "InprocServer32"),
             (
@@ -1146,32 +1311,229 @@ mod windows_vcam {
         for (actual, expected, what) in checks {
             if actual.as_deref() != Some(expected.as_str()) {
                 return Err(format!(
-                    "registry verification failed for {what}: expected {expected:?}, \
-                     read back {actual:?}."
+                    "registry verification failed for {what} in {}: expected {expected:?}, \
+                     read back {actual:?}.",
+                    hive_name(hive)
                 ));
             }
         }
         let merit = query_dword(&instance, "Merit");
         if merit != Some(VCAM_MERIT) {
             return Err(format!(
-                "registry verification failed for Merit: expected {VCAM_MERIT:#010X}, \
-                 read back {merit:?}."
+                "registry verification failed for Merit in {}: expected {VCAM_MERIT:#010X}, \
+                 read back {merit:?}.",
+                hive_name(hive)
             ));
         }
         Ok(filter_data_warning)
     }
 
-    pub fn unregister() -> Result<(), String> {
-        // Delete the category instance first (unlists the device),
-        // then the COM registration.
-        delete_tree(
-            &format!(
-                r"Software\Classes\CLSID\{}\Instance",
-                super::VIDEO_INPUT_CATEGORY_CLSID
-            ),
+    /// What one hive currently holds for this filter, read fresh.
+    struct Registration {
+        dll_path: Option<String>,
+        friendly_name: Option<String>,
+        device_path: Option<String>,
+        merit: Option<u32>,
+        filter_data_len: Option<u32>,
+    }
+
+    fn read_registration(hive: *mut c_void) -> Registration {
+        let inproc = open_key(hive, &inproc_server_key());
+        let instance = open_key(hive, &category_instance_key());
+        Registration {
+            dll_path: inproc.as_ref().and_then(|key| query_string(key, None)),
+            friendly_name: instance
+                .as_ref()
+                .and_then(|key| query_string(key, Some("FriendlyName"))),
+            device_path: instance
+                .as_ref()
+                .and_then(|key| query_string(key, Some("DevicePath"))),
+            merit: instance.as_ref().and_then(|key| query_dword(key, "Merit")),
+            filter_data_len: instance
+                .as_ref()
+                .and_then(|key| query_binary_len(key, "FilterData")),
+        }
+    }
+
+    impl Registration {
+        /// True when this hive lists the device pointing at `dll`
+        /// (the exact path this build registers).
+        fn points_at(&self, dll: &std::path::Path) -> bool {
+            self.dll_path.as_deref() == Some(dll.to_string_lossy().as_ref())
+                && self.friendly_name.as_deref() == Some(VCAM_FRIENDLY_NAME)
+        }
+
+        fn describe(&self, hive: &str) -> String {
+            match &self.dll_path {
+                None => format!("{hive}: not registered"),
+                Some(path) => format!(
+                    "{hive}: DLL {path} ({}), FriendlyName {:?}, DevicePath {:?}, \
+                     Merit {}, FilterData {}",
+                    if std::path::Path::new(path).is_file() {
+                        "exists"
+                    } else {
+                        "MISSING FILE"
+                    },
+                    self.friendly_name.as_deref().unwrap_or("-"),
+                    self.device_path.as_deref().unwrap_or("-"),
+                    self.merit
+                        .map(|merit| format!("{merit:#010X}"))
+                        .unwrap_or_else(|| "-".into()),
+                    self.filter_data_len
+                        .map(|len| format!("{len} bytes"))
+                        .unwrap_or_else(|| "absent".into()),
+                ),
+            }
+        }
+    }
+
+    /// Diagnostics for the UI, read from the registry as it is now.
+    pub fn diagnostics() -> String {
+        let system = read_registration(HKEY_LOCAL_MACHINE);
+        let user = read_registration(HKEY_CURRENT_USER);
+        format!(
+            "{}\n{}\nCategory {} Instance\\{}; DLL architecture {} \
+             ({}-bit apps only; 32-bit apps cannot use it).",
+            system.describe("System (HKLM, enumerated by Meet/OBS)"),
+            user.describe("Per-user (HKCU, fallback only)"),
+            super::VIDEO_INPUT_CATEGORY_CLSID,
             VCAM_CLSID,
-        )?;
-        delete_tree(r"Software\Classes\CLSID", VCAM_CLSID)?;
+            std::env::consts::ARCH,
+            if cfg!(target_pointer_width = "64") {
+                64
+            } else {
+                32
+            },
+        )
+    }
+
+    /// True when the machine registration already points at the
+    /// current embedded DLL in ProgramData, byte for byte: no
+    /// elevation needed on this enable.
+    fn system_registration_current() -> Option<std::path::PathBuf> {
+        let dll = system_dll_path().ok()?;
+        if !read_registration(HKEY_LOCAL_MACHINE).points_at(&dll) {
+            return None;
+        }
+        match std::fs::read(&dll) {
+            Ok(existing) if existing == EMBEDDED_DLL => Some(dll),
+            _ => None,
+        }
+    }
+
+    /// Makes sure other apps can enumerate "Camera Link" and returns
+    /// the DLL to load for the sender plus a status note. With
+    /// `elevate`, a missing/stale machine registration is fixed via
+    /// the elevated helper (one UAC prompt) and verified in HKLM;
+    /// declining elevation falls back to per-user registration with
+    /// a plain warning instead of a false success. Without
+    /// `elevate` (decoder thread) no prompt is shown.
+    pub fn ensure_registered(elevate: bool) -> Result<(std::path::PathBuf, String), String> {
+        if EMBEDDED_DLL.is_empty() {
+            return Err("this build does not embed the virtual webcam filter DLL \
+                 (CAMERA_LINK_VCAM_DLL was an empty placeholder)."
+                .into());
+        }
+        if let Some(dll) = system_registration_current() {
+            // A stale per-user entry from 0.3.1 would shadow nothing
+            // once HKLM is right, but remove it so diagnostics and
+            // COM activation stay unambiguous.
+            let _ = unregister_hive(HKEY_CURRENT_USER);
+            return Ok((
+                dll.clone(),
+                format!(
+                    "Virtual webcam \"{VCAM_FRIENDLY_NAME}\" is registered system-wide ({}); \
+                     select it in Meet, OBS or another DirectShow app.",
+                    dll.display()
+                ),
+            ));
+        }
+        if elevate {
+            match run_elevated_helper("--vcam-register-system") {
+                Ok(()) => {
+                    // Verify in the hive enumeration actually reads.
+                    // The helper reporting success is not enough: a
+                    // registration written to the wrong place was
+                    // exactly the 0.3.1 failure.
+                    if let Some(dll) = system_registration_current() {
+                        let _ = unregister_hive(HKEY_CURRENT_USER);
+                        return Ok((
+                            dll.clone(),
+                            format!(
+                                "Virtual webcam \"{VCAM_FRIENDLY_NAME}\" registered system-wide ({}); \
+                                 select it in Meet, OBS or another DirectShow app. \
+                                 If an app was already open, restart it to refresh its camera list.",
+                                dll.display()
+                            ),
+                        ));
+                    }
+                    return Err(
+                        "the elevated registration finished but HKLM does not list \
+                         Camera Link with the current DLL; see the diagnostics below."
+                            .into(),
+                    );
+                }
+                Err(error) => {
+                    // Declined UAC or helper failure: keep frames
+                    // flowing via the per-user fallback, but say
+                    // clearly that most apps will not list it.
+                    let (dll, warning) = register_per_user()?;
+                    return Ok((
+                        dll,
+                        format!(
+                            "System-wide registration did not happen ({error}). \
+                             Registered per-user only: most apps (Meet, OBS) enumerate \
+                             machine-registered cameras and will NOT list Camera Link. \
+                             Use \"Register virtual webcam for all apps\" and approve \
+                             the administrator prompt. {warning}"
+                        ),
+                    ));
+                }
+            }
+        }
+        let (dll, warning) = register_per_user()?;
+        Ok((
+            dll,
+            format!(
+                "Virtual webcam registered per-user only; Meet/OBS enumerate \
+                 machine-registered cameras, so use \"Register virtual webcam \
+                 for all apps\" in Camera Link. {warning}"
+            ),
+        ))
+    }
+
+    /// Per-user fallback: extract to LOCALAPPDATA and register HKCU.
+    fn register_per_user() -> Result<(std::path::PathBuf, String), String> {
+        let (dll, extract_warning) = extract_dll_to(dll_path()?)?;
+        let filter_data_warning = register_in_hive(HKEY_CURRENT_USER, &dll)?;
+        let mut note = format!(
+            "Virtual webcam \"{VCAM_FRIENDLY_NAME}\" registered for this user ({}).",
+            dll.display()
+        );
+        for warning in [extract_warning, filter_data_warning]
+            .into_iter()
+            .flatten()
+        {
+            note = format!("{warning} {note}");
+        }
+        Ok((dll, note))
+    }
+
+    pub fn unregister() -> Result<(), String> {
+        // Machine registration first (elevated): if the user declines
+        // or it fails, report that instead of claiming removal while
+        // other apps still list the device.
+        if read_registration(HKEY_LOCAL_MACHINE).dll_path.is_some() {
+            run_elevated_helper("--vcam-unregister-system")?;
+            if read_registration(HKEY_LOCAL_MACHINE).dll_path.is_some() {
+                return Err(
+                    "the elevated unregistration finished but HKLM still lists \
+                     Camera Link; see the diagnostics below."
+                        .into(),
+                );
+            }
+        }
+        unregister_hive(HKEY_CURRENT_USER)?;
         if let Ok(path) = dll_path() {
             // Best effort: the file stays if another app has it
             // loaded, which is harmless once unregistered.
@@ -1180,24 +1542,33 @@ mod windows_vcam {
         Ok(())
     }
 
-    fn delete_tree(parent: &str, sub_key: &str) -> Result<(), String> {
+    fn unregister_hive(hive: *mut c_void) -> Result<(), String> {
+        // Delete the category instance first (unlists the device),
+        // then the COM registration.
+        delete_tree(
+            hive,
+            &format!(
+                r"Software\Classes\CLSID\{}\Instance",
+                super::VIDEO_INPUT_CATEGORY_CLSID
+            ),
+            VCAM_CLSID,
+        )?;
+        delete_tree(hive, r"Software\Classes\CLSID", VCAM_CLSID)
+    }
+
+    fn delete_tree(hive: *mut c_void, parent: &str, sub_key: &str) -> Result<(), String> {
         let wide_parent = wide(parent);
         let mut key: *mut c_void = std::ptr::null_mut();
         let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                wide_parent.as_ptr(),
-                0,
-                KEY_ALL_ACCESS,
-                &mut key,
-            )
+            RegOpenKeyExW(hive, wide_parent.as_ptr(), 0, KEY_ALL_ACCESS, &mut key)
         };
         if status == ERROR_FILE_NOT_FOUND {
             return Ok(()); // never registered
         }
         if status != ERROR_SUCCESS {
             return Err(format!(
-                "opening registry key HKCU\\{parent} failed (error {status})."
+                "opening registry key {}\\{parent} failed (error {status}).",
+                hive_name(hive)
             ));
         }
         let key = RegKey(key);
@@ -1205,7 +1576,208 @@ mod windows_vcam {
         let status = unsafe { RegDeleteTreeW(key.0, wide_sub.as_ptr()) };
         if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
             return Err(format!(
-                "deleting registry key HKCU\\{parent}\\{sub_key} failed (error {status})."
+                "deleting registry key {}\\{parent}\\{sub_key} failed (error {status}).",
+                hive_name(hive)
+            ));
+        }
+        Ok(())
+    }
+
+    // --- Elevated helper (same executable, UAC "runas") ---
+    //
+    // Upstream softcam registers through an installer that requests
+    // administrator rights and calls the DLL's DllRegisterServer,
+    // which writes HKLM. This mirrors that: the helper instance
+    // extracts the embedded DLL to ProgramData and calls
+    // DllRegisterServer / DllUnregisterServer on it, so the registry
+    // state is byte-for-byte what regsvr32 would produce (including
+    // FilterData from the filter mapper). No paid signing is
+    // involved; UAC approval is the only gate.
+
+    pub fn helper_exit_code() -> Option<i32> {
+        let arg = std::env::args().nth(1)?;
+        let result = match arg.as_str() {
+            "--vcam-register-system" => register_system(),
+            "--vcam-unregister-system" => unregister_system(),
+            _ => return None,
+        };
+        match result {
+            Ok(()) => {
+                link_core::log(&format!("vcam helper {arg}: ok"));
+                Some(0)
+            }
+            Err(error) => {
+                link_core::log(&format!("vcam helper {arg} failed: {error}"));
+                Some(1)
+            }
+        }
+    }
+
+    fn register_system() -> Result<(), String> {
+        let (dll, warning) = extract_dll_to(system_dll_path()?)?;
+        if let Some(warning) = warning {
+            link_core::log(&format!("vcam helper: {warning}"));
+        }
+        // The real registration path first (AMovieDllRegisterServer2
+        // + IFilterMapper2::RegisterFilter into HKLM).
+        match call_dll_export(&dll, "DllRegisterServer") {
+            Ok(()) if read_registration(HKEY_LOCAL_MACHINE).points_at(&dll) => Ok(()),
+            Ok(()) => {
+                link_core::log(
+                    "vcam helper: DllRegisterServer succeeded but HKLM does not \
+                     point at the ProgramData DLL; writing HKLM directly",
+                );
+                register_in_hive(HKEY_LOCAL_MACHINE, &dll).map(|_| ())
+            }
+            Err(error) => {
+                link_core::log(&format!(
+                    "vcam helper: DllRegisterServer failed ({error}); writing HKLM directly"
+                ));
+                register_in_hive(HKEY_LOCAL_MACHINE, &dll).map(|_| ())
+            }
+        }
+    }
+
+    fn unregister_system() -> Result<(), String> {
+        if let Ok(dll) = system_dll_path() {
+            if dll.is_file() {
+                // Best effort: manual HKLM cleanup below is the
+                // guarantee, even if the DLL export fails.
+                if let Err(error) = call_dll_export(&dll, "DllUnregisterServer") {
+                    link_core::log(&format!(
+                        "vcam helper: DllUnregisterServer failed ({error}); \
+                         removing HKLM entries directly"
+                    ));
+                }
+            }
+        }
+        unregister_hive(HKEY_LOCAL_MACHINE)?;
+        if let Ok(dll) = system_dll_path() {
+            let _ = std::fs::remove_file(dll);
+        }
+        Ok(())
+    }
+
+    /// Loads the filter DLL and calls one of its `STDAPI` exports
+    /// (`DllRegisterServer` / `DllUnregisterServer`).
+    fn call_dll_export(dll: &std::path::Path, export: &str) -> Result<(), String> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+            fn FreeLibrary(module: *mut c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        type DllExportFn = unsafe extern "system" fn() -> i32;
+        let wide_path = wide(&dll.to_string_lossy());
+        let export_z = format!("{export}\0");
+        unsafe {
+            let module = LoadLibraryW(wide_path.as_ptr());
+            if module.is_null() {
+                return Err(format!(
+                    "loading {} failed (error {})",
+                    dll.display(),
+                    GetLastError()
+                ));
+            }
+            let symbol = GetProcAddress(module, export_z.as_ptr());
+            if symbol.is_null() {
+                FreeLibrary(module);
+                return Err(format!("{} does not export {export}", dll.display()));
+            }
+            let function = std::mem::transmute::<*mut c_void, DllExportFn>(symbol);
+            let hr = function();
+            FreeLibrary(module);
+            if hr < 0 {
+                return Err(format!("{export} failed (HRESULT 0x{hr:08X})"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Relaunches this executable elevated with `arg`, waits for it,
+    /// and reports its exit code. Error 1223 is the user declining
+    /// the UAC prompt.
+    fn run_elevated_helper(arg: &str) -> Result<(), String> {
+        #[repr(C)]
+        struct ShellExecuteInfoW {
+            cb_size: u32,
+            mask: u32,
+            hwnd: *mut c_void,
+            verb: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+            inst_app: *mut c_void,
+            id_list: *mut c_void,
+            class: *const u16,
+            key_class: *mut c_void,
+            hot_key: u32,
+            icon_or_monitor: *mut c_void,
+            process: *mut c_void,
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+            fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+        const SW_SHOWNORMAL: i32 = 1;
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        const ERROR_CANCELLED: u32 = 1223;
+
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("cannot locate the Camera Link executable: {e}"))?;
+        let verb = wide("runas");
+        let file = wide(&exe.to_string_lossy());
+        let parameters = wide(arg);
+        let mut info = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            mask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: std::ptr::null_mut(),
+            verb: verb.as_ptr(),
+            file: file.as_ptr(),
+            parameters: parameters.as_ptr(),
+            directory: std::ptr::null(),
+            show: SW_SHOWNORMAL,
+            inst_app: std::ptr::null_mut(),
+            id_list: std::ptr::null_mut(),
+            class: std::ptr::null(),
+            key_class: std::ptr::null_mut(),
+            hot_key: 0,
+            icon_or_monitor: std::ptr::null_mut(),
+            process: std::ptr::null_mut(),
+        };
+        let launched = unsafe { ShellExecuteExW(&mut info) };
+        if launched == 0 {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_CANCELLED {
+                return Err("administrator approval was declined".into());
+            }
+            return Err(format!(
+                "launching the elevated registration helper failed (error {error})"
+            ));
+        }
+        if info.process.is_null() {
+            return Err("the elevated registration helper did not start".into());
+        }
+        let mut exit_code = 1u32;
+        unsafe {
+            WaitForSingleObject(info.process, INFINITE);
+            GetExitCodeProcess(info.process, &mut exit_code);
+            CloseHandle(info.process);
+        }
+        if exit_code != 0 {
+            return Err(format!(
+                "the elevated registration helper failed (exit code {exit_code}); \
+                 details are in the Camera Link log"
             ));
         }
         Ok(())
@@ -1318,6 +1890,20 @@ mod tests {
         assert_ne!(VCAM_CLSID, VIDEO_INPUT_CATEGORY_CLSID);
         // MERIT_DO_NOT_USE, as in the filter's s_reg_filter2.
         assert_eq!(VCAM_MERIT, 0x0020_0000);
+    }
+
+    #[test]
+    fn display_dims_corrects_rotation_squeeze_only() {
+        // Announced landscape, decoded portrait (Wi-Fi rotation):
+        // display at the announced aspect to unsqueeze.
+        assert_eq!(display_dims((1920, 1080), (1080, 1920)), (1920, 1080));
+        assert_eq!(display_dims((1080, 1920), (1920, 1080)), (1080, 1920));
+        // Matching orientation: decoded size wins, even when the
+        // announced size differs (announced 4K, decoded 1080p).
+        assert_eq!(display_dims((3840, 2160), (1920, 1080)), (1920, 1080));
+        assert_eq!(display_dims((1920, 1080), (1920, 1080)), (1920, 1080));
+        // Unknown announced size: decoded size.
+        assert_eq!(display_dims((0, 0), (1080, 1920)), (1080, 1920));
     }
 
     #[test]
