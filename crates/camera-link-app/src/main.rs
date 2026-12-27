@@ -542,9 +542,7 @@ impl App {
                 if ui
                     .add_enabled(
                         !busy,
-                        egui::Button::new(
-                            self.i18n.t("Register virtual webcam for all apps"),
-                        ),
+                        egui::Button::new(self.i18n.t("Register virtual webcam for all apps")),
                     )
                     .clicked()
                 {
@@ -1850,10 +1848,9 @@ impl App {
                     self.disconnect();
                 }
             });
-                if self.stats.decoded_size != (0, 0)
-                    && self.stats.decoded_size != self.stats.frame_size
-                {
-                    ui.colored_label(
+            if self.stats.decoded_size != (0, 0) && self.stats.decoded_size != self.stats.frame_size
+            {
+                ui.colored_label(
                         theme::WARNING,
                         self.i18n
                             .t("The phone announced {}x{} but sends {}x{} frames (rotation). The preview and virtual webcam correct the aspect ratio; if the picture is still stretched, restart Live on the phone.")
@@ -1862,11 +1859,11 @@ impl App {
                             .replacen("{}", &self.stats.decoded_size.0.to_string(), 1)
                             .replacen("{}", &self.stats.decoded_size.1.to_string(), 1),
                     );
-                }
-                if let Some(error) = &self.audio_error {
-                    ui.colored_label(theme::WARNING, self.i18n.t(error));
-                }
-                return;
+            }
+            if let Some(error) = &self.audio_error {
+                ui.colored_label(theme::WARNING, self.i18n.t(error));
+            }
+            return;
         }
         if self.phase == Phase::Streaming {
             theme::card(ui, |ui| {

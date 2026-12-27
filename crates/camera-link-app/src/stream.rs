@@ -908,12 +908,12 @@ impl PreviewDecoder {
             crate::virtual_webcam::display_dims(self.announced, (width, height));
         // Only the aspect matters for display; when no correction
         // applies keep the (possibly downscaled) output size.
-        let (display_width, display_height) =
-            if (display_width, display_height) == (width, height) {
-                (out_w, out_h)
-            } else {
-                (display_width, display_height)
-            };
+        let (display_width, display_height) = if (display_width, display_height) == (width, height)
+        {
+            (out_w, out_h)
+        } else {
+            (display_width, display_height)
+        };
         let frame = PreviewFrame {
             width: out_w,
             height: out_h,

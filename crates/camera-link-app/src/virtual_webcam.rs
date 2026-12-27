@@ -113,10 +113,7 @@ fn capped_dims(width: usize, height: usize) -> (usize, usize) {
 /// orientation size differences (e.g. announced 4K, decoded 1080p)
 /// keep the decoded size.
 #[allow(dead_code)] // Windows sender + preview + tests
-pub fn display_dims(
-    announced: (usize, usize),
-    decoded: (usize, usize),
-) -> (usize, usize) {
+pub fn display_dims(announced: (usize, usize), decoded: (usize, usize)) -> (usize, usize) {
     let (aw, ah) = announced;
     let (dw, dh) = decoded;
     if aw == 0 || ah == 0 || dw == 0 || dh == 0 {
@@ -1006,9 +1003,7 @@ mod windows_vcam {
     fn open_key(hive: *mut c_void, sub_key: &str) -> Option<RegKey> {
         let wide = wide(sub_key);
         let mut key: *mut c_void = std::ptr::null_mut();
-        let status = unsafe {
-            RegOpenKeyExW(hive, wide.as_ptr(), 0, KEY_QUERY_VALUE, &mut key)
-        };
+        let status = unsafe { RegOpenKeyExW(hive, wide.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) };
         if status != ERROR_SUCCESS {
             return None;
         }
@@ -1467,11 +1462,9 @@ mod windows_vcam {
                             ),
                         ));
                     }
-                    return Err(
-                        "the elevated registration finished but HKLM does not list \
+                    return Err("the elevated registration finished but HKLM does not list \
                          Camera Link with the current DLL; see the diagnostics below."
-                            .into(),
-                    );
+                        .into());
                 }
                 Err(error) => {
                     // Declined UAC or helper failure: keep frames
@@ -1510,10 +1503,7 @@ mod windows_vcam {
             "Virtual webcam \"{VCAM_FRIENDLY_NAME}\" registered for this user ({}).",
             dll.display()
         );
-        for warning in [extract_warning, filter_data_warning]
-            .into_iter()
-            .flatten()
-        {
+        for warning in [extract_warning, filter_data_warning].into_iter().flatten() {
             note = format!("{warning} {note}");
         }
         Ok((dll, note))
@@ -1526,11 +1516,9 @@ mod windows_vcam {
         if read_registration(HKEY_LOCAL_MACHINE).dll_path.is_some() {
             run_elevated_helper("--vcam-unregister-system")?;
             if read_registration(HKEY_LOCAL_MACHINE).dll_path.is_some() {
-                return Err(
-                    "the elevated unregistration finished but HKLM still lists \
+                return Err("the elevated unregistration finished but HKLM still lists \
                      Camera Link; see the diagnostics below."
-                        .into(),
-                );
+                    .into());
             }
         }
         unregister_hive(HKEY_CURRENT_USER)?;
@@ -1559,9 +1547,8 @@ mod windows_vcam {
     fn delete_tree(hive: *mut c_void, parent: &str, sub_key: &str) -> Result<(), String> {
         let wide_parent = wide(parent);
         let mut key: *mut c_void = std::ptr::null_mut();
-        let status = unsafe {
-            RegOpenKeyExW(hive, wide_parent.as_ptr(), 0, KEY_ALL_ACCESS, &mut key)
-        };
+        let status =
+            unsafe { RegOpenKeyExW(hive, wide_parent.as_ptr(), 0, KEY_ALL_ACCESS, &mut key) };
         if status == ERROR_FILE_NOT_FOUND {
             return Ok(()); // never registered
         }
