@@ -203,6 +203,18 @@ struct App {
     wifi_host: String,
     wifi_port: String,
     wifi_code: String,
+    /// 6-digit USB pairing code typed by the user. Optional when a
+    /// trusted token is stored, and with older phones. Never saved
+    /// to disk and never logged; cleared once pairing succeeds.
+    usb_code: String,
+    /// Mirror of `config::is_paired()` for rendering (the config is
+    /// the source of truth; refreshed on connect/token/forget).
+    paired: bool,
+    /// Ask egui to focus the USB pairing-code field next frame
+    /// (after a pairing rejection surfaced the Devices screen).
+    focus_usb_code: bool,
+    /// Confirmation shown in Settings after forgetting pairing.
+    pairing_notice: Option<String>,
     /// Remembered Wi-Fi hosts (host+port only, never the pairing code).
     recent_wifi: Vec<config::RecentWifi>,
     /// Host+port of the in-flight manual Wi-Fi attempt, remembered in
@@ -319,6 +331,10 @@ impl App {
             wifi_host: config::get_string("wifi_host").unwrap_or_default(),
             wifi_port: config::get_string("wifi_port").unwrap_or_else(|| "8765".into()),
             wifi_code: String::new(),
+            usb_code: String::new(),
+            paired: config::is_paired(),
+            focus_usb_code: false,
+            pairing_notice: None,
             recent_wifi: config::recent_wifi(),
             pending_wifi: None,
             focus_wifi_code: false,
@@ -363,6 +379,18 @@ impl App {
         {
             return;
         }
+        // A typed code must be exactly 6 digits; an empty field is
+        // fine (trusted token, or an older phone without pairing).
+        let typed = self.usb_code.trim();
+        if !typed.is_empty() && !link_core::pairing::is_valid_code(typed) {
+            self.error = Some(
+                self.i18n
+                    .t(link_core::pairing::PAIRING_INVALID_CODE_MESSAGE)
+                    .into(),
+            );
+            self.focus_usb_code = true;
+            return;
+        }
         self.pending_wifi = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.adb_rx = Some(rx);
@@ -388,13 +416,23 @@ impl App {
         {
             return;
         }
+        // Typed code wins, otherwise the stored trusted token,
+        // otherwise no auth (older phone). The code is never saved.
+        let identity = match config::pairing_identity(Some(&self.usb_code)) {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.error = Some(self.i18n.t(&error).into());
+                self.focus_usb_code = true;
+                return;
+            }
+        };
         self.error = None;
         self.phase = Phase::Connecting;
         self.status = self.i18n.t("Connecting through ADB...").into();
         let (tx, rx) = std::sync::mpsc::channel();
         self.connect_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(adb::connect(8765));
+            let _ = tx.send(adb::connect(8765, identity));
         });
     }
 
@@ -434,8 +472,9 @@ impl App {
         self.connect_rx = Some(rx);
         let host = self.wifi_host.clone();
         let code = self.wifi_code.clone();
+        let device_id = config::pairing_device_id();
         std::thread::spawn(move || {
-            let _ = tx.send(wifi::connect(&host, port, &code));
+            let _ = tx.send(wifi::connect(&host, port, &code, &device_id));
         });
     }
 
@@ -695,7 +734,18 @@ impl App {
     /// the buffered events of an auto-connected session on adoption.
     fn handle_ui_event(&mut self, event: stream::UiEvent) -> bool {
         match event {
+            stream::UiEvent::PairingStored => {
+                // The worker already stored the token; refresh the
+                // paired state and drop the typed code.
+                self.paired = true;
+                self.usb_code.clear();
+                self.auto_shared.clear_pairing_block();
+                link_core::log("USB pairing complete: this computer is trusted");
+                false
+            }
             stream::UiEvent::Connected { kind, device_name } => {
+                self.auto_shared.clear_pairing_block();
+                self.paired = config::is_paired();
                 self.transport = Some(kind);
                 self.device_name = device_name;
                 self.phase = Phase::Streaming;
@@ -721,12 +771,20 @@ impl App {
                 true
             }
             stream::UiEvent::Error(error) => {
+                // Pairing rejections land the user on the Devices
+                // screen with the code field focused: the fix is
+                // typing the code shown on the phone.
+                let pairing_error = link_core::pairing::is_pairing_error(&error);
                 self.reset_session(
                     self.i18n
                         .t("Connection failed. Check the phone prompt and USB cable, then retry.")
                         .into(),
-                    Some(error),
+                    Some(self.i18n.t(&error).into()),
                 );
+                if pairing_error {
+                    self.section = Section::Devices;
+                    self.focus_usb_code = true;
+                }
                 true
             }
             stream::UiEvent::Stats(stats) => {
@@ -779,6 +837,29 @@ impl App {
             if self.handle_ui_event(event) {
                 break;
             }
+        }
+    }
+
+    /// Surfaces a pairing rejection from silent auto-connect once
+    /// the window is open again (never while hidden/minimized, so
+    /// there is no status spam in the tray): the user lands on the
+    /// Devices screen with the code field focused.
+    fn poll_pairing_notice(&mut self, ctx: &egui::Context) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.hidden || minimized {
+            return;
+        }
+        if let Some(notice) = self.auto_shared.take_pairing_notice() {
+            if self.phase == Phase::Streaming {
+                return;
+            }
+            self.error = Some(self.i18n.t(&notice).into());
+            self.status = self
+                .i18n
+                .t("Enter the pairing code shown on the phone, then connect.")
+                .into();
+            self.section = Section::Devices;
+            self.focus_usb_code = true;
         }
     }
 
@@ -1004,6 +1085,7 @@ impl eframe::App for App {
         self.poll_vcam();
         self.poll_adb_download();
         self.poll_auto_connect();
+        self.poll_pairing_notice(ctx);
         self.check_update();
         self.poll_update();
         self.poll_session(ctx);
@@ -1606,11 +1688,56 @@ impl App {
                     }
                     ui.label(
                         egui::RichText::new(self.i18n.t(
-                            "While the window is minimized or hidden in the tray and no phone is connected, Camera Link silently tries to connect via ADB every 15 seconds. Failures are not shown.",
+                            "While the window is minimized or hidden in the tray and no phone is connected, Camera Link silently tries to connect via ADB every 15 seconds, using the trusted pairing token when paired. Failures are not shown, except a pairing rejection, which stops the retries and is shown when the window is opened.",
                         ))
                         .color(theme::ON_SURFACE_VARIANT)
                         .size(15.0),
                     );
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new(self.i18n.t("USB pairing"))
+                            .strong()
+                            .size(16.5),
+                    );
+                    ui.label(
+                        egui::RichText::new(self.i18n.t(if self.paired {
+                            "This computer is paired with the phone: USB connections use the trusted token, no code needed."
+                        } else {
+                            "This computer is not paired yet: enter the 6-digit code shown on the phone in LIVE USB (ADB) mode on the Devices screen."
+                        }))
+                        .color(theme::ON_SURFACE_VARIANT)
+                        .size(15.0),
+                    );
+                    ui.add_space(6.0);
+                    if ui.button(self.i18n.t("Forget pairing")).clicked() {
+                        // Deletes the trusted token and the device
+                        // id together: the next pairing is a new
+                        // device and needs the code again.
+                        config::forget_pairing();
+                        self.paired = false;
+                        self.usb_code.clear();
+                        self.auto_shared.clear_pairing_block();
+                        self.pairing_notice = Some(
+                            self.i18n
+                                .t("Pairing forgotten. Enter the code shown on the phone on the next USB connection.")
+                                .into(),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(self.i18n.t(
+                            "Forget pairing deletes the trusted token and this computer's device id. The next USB connection needs the 6-digit code shown on the phone again.",
+                        ))
+                        .color(theme::ON_SURFACE_VARIANT)
+                        .size(15.0),
+                    );
+                    if let Some(notice) = &self.pairing_notice {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(notice)
+                                .color(theme::ON_SURFACE_VARIANT)
+                                .size(15.0),
+                        );
+                    }
                 });
                 return;
             }
@@ -1936,7 +2063,7 @@ impl App {
             ("1", "Connect the cable",
              "Plug the phone into this computer and enable USB debugging in Android developer options. Accept the debugging prompt on the phone."),
             ("2", "Start LIVE on the phone",
-             "Open Camera, choose LIVE, then USB (ADB). Follow the tutorial on the phone."),
+             "Open Camera, choose LIVE, then USB (ADB). The first time, enter the 6-digit pairing code shown on the phone below; after that this computer is trusted."),
             ("3", "Watch here or in OBS",
              "Add the Camera Link source in OBS, or keep this window open for the preview. Phone audio plays here and in OBS; use the audio toggle to mute it."),
         ];
@@ -2033,6 +2160,29 @@ impl App {
                     );
                 });
             });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(self.i18n.t("USB pairing code"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.usb_code)
+                        .id(egui::Id::new("usb-pairing-code"))
+                        .desired_width(90.0),
+                );
+            });
+            if self.focus_usb_code {
+                self.focus_usb_code = false;
+                ui.memory_mut(|memory| {
+                    memory.request_focus(egui::Id::new("usb-pairing-code"));
+                });
+            }
+            ui.label(
+                egui::RichText::new(self.i18n.t(if self.paired {
+                    "This computer is paired: leave the code empty to connect with the trusted token, or enter a new code to pair again."
+                } else {
+                    "First time with this phone? Enter the 6-digit code shown on the phone in LIVE USB (ADB) mode. Older phones connect without a code."
+                }))
+                .color(theme::ON_SURFACE_VARIANT),
+            );
         });
         ui.add_space(12.0);
         theme::card(ui, |ui| {

@@ -160,6 +160,10 @@ pub enum UiEvent {
         kind: TransportKind,
         device_name: String,
     },
+    /// The phone issued a trusted pairing token and the worker has
+    /// already stored it in the local config (the token itself never
+    /// travels to the UI). The UI only refreshes its paired state.
+    PairingStored,
     Disconnected(String),
     Error(String),
     Stats(Stats),
@@ -480,6 +484,19 @@ impl Worker {
                         self.send_ui(UiEvent::Connected { kind, device_name });
                     }
                     LinkEvent::Packet(packet) => self.on_packet(packet),
+                    LinkEvent::PairingToken(token) => {
+                        // Stored here, on the worker, not by the UI:
+                        // the window may be hidden in the tray and
+                        // its update loop stalled, and the token must
+                        // survive even if the app is quit before the
+                        // window is reopened.
+                        if crate::config::store_pairing_token(&token) {
+                            link_core::log("pairing token stored for this computer");
+                            self.send_ui(UiEvent::PairingStored);
+                        } else {
+                            link_core::log("pairing token from phone was malformed, not stored");
+                        }
+                    }
                     LinkEvent::Disconnected(reason) => {
                         link_core::log(&format!("disconnected: {reason}"));
                         self.send_ui(UiEvent::Disconnected(reason));
@@ -641,6 +658,10 @@ impl Worker {
             Packet::AudioFrame { pcm_s16le, .. } if self.audio_enabled => {
                 self.audio.push_pcm(pcm_s16le);
             }
+            // Pairing tokens arrive as their own LinkEvent and are
+            // stored by the worker; one reaching on_packet is never
+            // republished towards OBS (kind is None above) or shown.
+            Packet::PairingToken(_) => {}
             _ => {}
         }
     }

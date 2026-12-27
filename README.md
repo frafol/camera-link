@@ -22,9 +22,13 @@ platform-tools automatically.
    phone with a USB data cable, unlock it, and accept the debugging prompt.
 3. On Android, open **Camera → LIVE → USB (ADB)** and press
    **Start transmission**.
-4. In Camera Link, press **Connect via ADB**. The desktop preview opens
-   automatically; for OBS, install the plugin from the **OBS** tab and add
-   **Sources → + → Camera Link**.
+4. In Camera Link, the first time enter the **6-digit pairing code** shown
+   on the phone in LIVE USB (ADB) mode in the **USB pairing code** field,
+   then press **Connect via ADB**. The phone then trusts this computer, so
+   later connections (including background auto-connect) need no code.
+   Older phones connect without a code, as before. The desktop preview
+   opens automatically; for OBS, install the plugin from the **OBS** tab
+   and add **Sources → + → Camera Link**.
 
 ### First open on macOS
 
@@ -57,6 +61,10 @@ no tray is available). With auto-connect on, while the window is
 minimized or hidden in the tray and no phone is connected, Camera Link
 silently retries the ADB connection every 15 seconds without showing
 errors, and stops once connected or when the window is restored.
+Auto-connect uses the trusted pairing token; if the phone rejects
+pairing (not paired yet, token no longer trusted, or pairing locked
+after too many wrong codes) the silent retries stop and the reason is
+shown when the window is opened, so you can enter the code.
 
 ## Transport and audio
 
@@ -65,6 +73,15 @@ errors, and stops once connected or when the window is restored.
   requires Android USB debugging and an accepted debugging prompt. Camera
   Link can download Google's Android platform-tools when ADB is not
   installed.
+- **USB pairing:** the first connection to a phone asks for the 6-digit
+  code shown on the phone in LIVE USB (ADB) mode. The phone then issues
+  this computer a trusted token, stored in Camera Link's local config
+  (owner-only file permissions where the platform allows; the code itself
+  is never saved), and later USB connections authenticate with it
+  automatically. Wrong codes are rejected, and repeated wrong codes lock
+  pairing temporarily. **Settings → Forget pairing** deletes the token
+  and this computer's device id, so the next connection needs the code
+  again. Older phones ignore pairing and connect without a code.
 - **Audio:** the phone sends raw PCM audio (48 kHz, mono or stereo as
   announced by the phone). It plays on the computer's default output device
   and is forwarded to the OBS source. Audio is **on by default**; the
@@ -80,6 +97,11 @@ the window.
 - **No phone found / unauthorized:** unlock Android, confirm the cable
   supports data, enable USB debugging, accept the debugging prompt on the
   phone, then connect again.
+- **Pairing required / wrong code / locked:** enter the current 6-digit
+  code shown on the phone in LIVE USB (ADB) mode in the **USB pairing
+  code** field and connect again. If pairing is locked after too many
+  wrong codes, wait a moment first. **Settings → Forget pairing** resets
+  this computer's pairing completely.
 - **Connected, but the preview is black:** confirm that transmission was
   started on the phone in USB (ADB) mode. The desktop requests a keyframe
   after connection.

@@ -10,6 +10,14 @@
 //! stream worker, and only hands the session to the UI once the phone
 //! actually connected. Failures are logged and otherwise silent: no
 //! error banner, no status spam, retry after [`RETRY_INTERVAL`].
+//! The one exception is a pairing rejection (HTTP 401/429: this
+//! computer is not paired yet, its token is no longer trusted, or
+//! pairing is locked): silent retries stop instead of hammering the
+//! phone with rejected credentials, and the notice is surfaced once
+//! when the window is opened so the user can enter the code. Auto-
+//! connect authenticates with the stored trusted token when there
+//! is one, and with no code otherwise (older phones connect as
+//! before; a newer phone answers pairing_required).
 //!
 //! While a connected session waits for the UI to adopt it (window
 //! still hidden), the supervisor keeps draining its UI events,
@@ -39,13 +47,15 @@ const DOWNLOAD_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 /// conditions are unit-tested: enabled AND window in the background
 /// (minimized or hidden in the tray) AND nothing connected/connecting
 /// AND no attempt already running AND no connected session waiting
-/// for adoption AND the retry interval has elapsed.
+/// for adoption AND pairing not rejected AND the retry interval has
+/// elapsed.
 pub fn should_attempt(
     enabled: bool,
     window_background: bool,
     busy_or_connected: bool,
     attempt_in_progress: bool,
     has_pending_session: bool,
+    pairing_blocked: bool,
     retry_due: bool,
 ) -> bool {
     enabled
@@ -53,6 +63,7 @@ pub fn should_attempt(
         && !busy_or_connected
         && !attempt_in_progress
         && !has_pending_session
+        && !pairing_blocked
         && retry_due
 }
 
@@ -83,6 +94,12 @@ pub struct AutoConnectShared {
     /// is stalled while hidden and never cleared the busy mirror.
     session_ended: Arc<AtomicBool>,
     attempt_in_progress: AtomicBool,
+    /// Set when the phone rejected pairing (401/429): silent
+    /// retries stop until the user pairs manually, forgets pairing,
+    /// or re-enables auto-connect.
+    pairing_blocked: AtomicBool,
+    /// The pairing rejection to surface once when the window opens.
+    pairing_notice: Mutex<Option<String>>,
     settings: Mutex<AutoSettings>,
     pending: Mutex<Option<PendingSession>>,
 }
@@ -95,6 +112,8 @@ impl AutoConnectShared {
             busy_or_connected: AtomicBool::new(false),
             session_ended: Arc::new(AtomicBool::new(false)),
             attempt_in_progress: AtomicBool::new(false),
+            pairing_blocked: AtomicBool::new(false),
+            pairing_notice: Mutex::new(None),
             settings: Mutex::new(settings),
             pending: Mutex::new(None),
         })
@@ -102,6 +121,43 @@ impl AutoConnectShared {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
+        if enabled {
+            // Turning auto-connect on is an explicit retry request.
+            self.clear_pairing_block();
+        }
+    }
+
+    pub fn pairing_blocked(&self) -> bool {
+        self.pairing_blocked.load(Ordering::Relaxed)
+    }
+
+    /// Records a pairing rejection: stop silent retries and keep
+    /// the message for the UI to surface when the window opens.
+    fn note_pairing_rejection(&self, message: String) {
+        self.pairing_blocked.store(true, Ordering::Relaxed);
+        *self
+            .pairing_notice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(message);
+    }
+
+    /// Takes the pending pairing notice, if any (shown once).
+    pub fn take_pairing_notice(&self) -> Option<String> {
+        self.pairing_notice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Pairing state changed (manual connect succeeded, token
+    /// stored, pairing forgotten, auto-connect re-enabled): silent
+    /// retries may resume.
+    pub fn clear_pairing_block(&self) {
+        self.pairing_blocked.store(false, Ordering::Relaxed);
+        *self
+            .pairing_notice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Mirrors UI state into the supervisor's view. Called every UI
@@ -184,6 +240,7 @@ pub fn spawn_supervisor(
                 shared.busy_effective(),
                 shared.attempt_in_progress(),
                 shared.has_pending_session(),
+                shared.pairing_blocked(),
                 due,
             ) {
                 continue;
@@ -200,6 +257,9 @@ pub fn spawn_supervisor(
                     (started + RETRY_INTERVAL).max(Instant::now() + Duration::from_secs(2))
                 }
                 AttemptOutcome::DownloadFailed => Instant::now() + DOWNLOAD_RETRY_INTERVAL,
+                // Blocked by the pairing gate until the user acts;
+                // the schedule itself no longer matters.
+                AttemptOutcome::PairingRejected => Instant::now() + DOWNLOAD_RETRY_INTERVAL,
             };
         }
     });
@@ -209,6 +269,7 @@ enum AttemptOutcome {
     Connected,
     Failed,
     DownloadFailed,
+    PairingRejected,
 }
 
 /// One silent attempt through the existing ADB path. On success the
@@ -244,7 +305,17 @@ fn attempt(
     {
         return AttemptOutcome::Failed;
     }
-    let session = match adb::connect(8765) {
+    // Token first when this computer is trusted; no code otherwise
+    // (older phones connect as before, a newer phone answers 401
+    // pairing_required and the rejection path below stops retries).
+    let identity = match crate::config::pairing_identity(None) {
+        Ok(identity) => identity,
+        Err(error) => {
+            link_core::log(&format!("auto-connect attempt failed silently: {error}"));
+            return AttemptOutcome::Failed;
+        }
+    };
+    let session = match adb::connect(8765, identity) {
         Ok(session) => session,
         Err(error) => {
             link_core::log(&format!("auto-connect attempt failed silently: {error}"));
@@ -277,6 +348,15 @@ fn attempt(
                 break;
             }
             Ok(UiEvent::Error(error)) => {
+                if link_core::pairing::is_pairing_error(&error) {
+                    // Not paired / token no longer trusted / locked:
+                    // stop silent retries, surface once on open.
+                    link_core::log(
+                        "auto-connect: pairing rejected by the phone, silent retries stopped until pairing is fixed",
+                    );
+                    shared.note_pairing_rejection(error);
+                    return AttemptOutcome::PairingRejected;
+                }
                 link_core::log(&format!("auto-connect attempt failed silently: {error}"));
                 return AttemptOutcome::Failed;
             }
@@ -376,19 +456,27 @@ mod tests {
     #[test]
     fn gating_requires_every_condition() {
         // The one combination that attempts: enabled, background,
-        // idle, nothing running or pending, retry due.
-        assert!(should_attempt(true, true, false, false, false, true));
+        // idle, nothing running or pending, pairing fine, retry due.
+        assert!(should_attempt(true, true, false, false, false, false, true));
         // Toggle off.
-        assert!(!should_attempt(false, true, false, false, false, true));
+        assert!(!should_attempt(
+            false, true, false, false, false, false, true
+        ));
         // Window visible: never auto-connect in the user's face.
-        assert!(!should_attempt(true, false, false, false, false, true));
+        assert!(!should_attempt(
+            true, false, false, false, false, false, true
+        ));
         // Already connected or connecting.
-        assert!(!should_attempt(true, true, true, false, false, true));
+        assert!(!should_attempt(true, true, true, false, false, false, true));
         // Overlapping attempts are impossible.
-        assert!(!should_attempt(true, true, false, true, false, true));
+        assert!(!should_attempt(true, true, false, true, false, false, true));
         // A connected session already waits for adoption.
-        assert!(!should_attempt(true, true, false, false, true, true));
+        assert!(!should_attempt(true, true, false, false, true, false, true));
+        // Pairing was rejected: no silent retries until fixed.
+        assert!(!should_attempt(true, true, false, false, false, true, true));
         // Retry interval not elapsed yet.
-        assert!(!should_attempt(true, true, false, false, false, false));
+        assert!(!should_attempt(
+            true, true, false, false, false, false, false
+        ));
     }
 }

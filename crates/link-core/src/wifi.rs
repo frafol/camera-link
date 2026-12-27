@@ -1,8 +1,11 @@
 //! Wi-Fi transport: connects directly to the phone's integrated Live
 //! Wi-Fi server (LAN, same companion WebSocket protocol as ADB). No ADB
 //! wireless pairing: the phone shows a 6-digit pairing code in LIVE
-//! Wi-Fi mode and the desktop sends it as `X-Pairing-Code`.
+//! Wi-Fi mode and the desktop sends it as `X-Pairing-Code` (kept for
+//! older phones) and as `X-Camera-Link-Code` with the device id/name
+//! headers (see [`crate::pairing`]).
 
+use crate::pairing::{PairingAuth, PairingIdentity};
 use crate::{adb, LinkEvent, LinkSession, TransportKind};
 use link_protocol::Packet;
 use std::sync::mpsc;
@@ -32,10 +35,11 @@ pub fn validate(host: &str, code: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn connect(host: &str, port: u16, code: &str) -> Result<LinkSession, String> {
+pub fn connect(host: &str, port: u16, code: &str, device_id: &str) -> Result<LinkSession, String> {
     validate(host, code)?;
     let host = host.trim().to_string();
     let code = code.to_string();
+    let identity = PairingIdentity::new(device_id.to_string(), PairingAuth::Code(code.clone()));
     let (event_tx, event_rx) = mpsc::sync_channel(adb::EVENT_QUEUE_CAPACITY);
     let (control_tx, control_rx) = mpsc::channel::<Packet>();
     let worker = std::thread::spawn(move || {
@@ -43,6 +47,7 @@ pub fn connect(host: &str, port: u16, code: &str) -> Result<LinkSession, String>
         if let Err(error) = adb::run_companion(
             &host,
             port,
+            &identity,
             Some(&code),
             TransportKind::Wifi,
             &name,
