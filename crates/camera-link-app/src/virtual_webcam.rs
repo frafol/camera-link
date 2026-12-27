@@ -102,6 +102,74 @@ fn capped_dims(width: usize, height: usize) -> (usize, usize) {
     (round4(width as f64 * scale), round4(height as f64 * scale))
 }
 
+/// Fixed virtual-webcam canvas. The device format NEVER changes
+/// while enabled: rotating the phone swaps the stream dimensions,
+/// and recreating the softcam camera at the new size made consumer
+/// apps drop the device until the user reselected it. Portrait
+/// content is pillarboxed into this landscape canvas instead, so
+/// rotation only changes the picture inside a stable 1920x1080
+/// format (same for the Linux v4l2loopback output).
+pub const VCAM_CANVAS: (usize, usize) = (1920, 1080);
+
+/// Rectangle (x, y, width, height) a `width`x`height` picture
+/// occupies inside the fixed canvas, aspect preserved, centered.
+/// Multiples of four (softcam rule), at least 4x4.
+#[allow(dead_code)] // Windows/Linux runtime + tests
+fn canvas_fit_rect(width: usize, height: usize) -> (usize, usize, usize, usize) {
+    let (canvas_w, canvas_h) = VCAM_CANVAS;
+    if width == 0 || height == 0 {
+        return (0, 0, canvas_w, canvas_h);
+    }
+    let scale = (canvas_w as f64 / width as f64).min(canvas_h as f64 / height as f64);
+    let round4 = |value: f64| ((value as usize) / 4 * 4).clamp(4, canvas_w.max(canvas_h));
+    let fit_w = round4(width as f64 * scale).min(canvas_w);
+    let fit_h = round4(height as f64 * scale).min(canvas_h);
+    ((canvas_w - fit_w) / 2, (canvas_h - fit_h) / 2, fit_w, fit_h)
+}
+
+/// One DirectShow category instance found in a registry hive.
+#[allow(dead_code)] // Windows runtime + tests
+#[derive(Debug, PartialEq, Eq)]
+struct CategoryInstance {
+    /// "HKLM" or "HKCU".
+    hive: &'static str,
+    /// Instance subkey name under `...\Instance\`.
+    name: String,
+    clsid: Option<String>,
+    friendly_name: Option<String>,
+}
+
+/// Which category instances to delete so "Camera Link" is listed
+/// exactly once. Enumeration merges HKCU and HKLM, so the 0.3.1
+/// per-user instance plus the 0.3.2 machine instance listed the
+/// camera twice. Keep only the canonical machine instance
+/// (`HKLM ...\Instance\{VCAM_CLSID}`); delete every other instance
+/// that is ours (matching CLSID value or friendly name), in either
+/// hive. Other vendors' instances are never touched. When no
+/// machine instance exists yet (per-user fallback), the per-user
+/// canonical instance is kept so the fallback still lists once.
+#[allow(dead_code)] // Windows runtime + tests
+fn instances_to_delete(instances: &[CategoryInstance]) -> Vec<(&'static str, String)> {
+    let ours = |instance: &CategoryInstance| {
+        instance.clsid.as_deref() == Some(VCAM_CLSID)
+            || instance.friendly_name.as_deref() == Some(VCAM_FRIENDLY_NAME)
+            || instance.name == VCAM_CLSID
+    };
+    let machine_canonical = instances
+        .iter()
+        .any(|i| i.hive == "HKLM" && i.name == VCAM_CLSID && ours(i));
+    instances
+        .iter()
+        .filter(|instance| ours(instance))
+        .filter(|instance| {
+            let canonical =
+                instance.name == VCAM_CLSID && (instance.hive == "HKLM" || !machine_canonical);
+            !canonical
+        })
+        .map(|instance| (instance.hive, instance.name.clone()))
+        .collect()
+}
+
 /// Display size for a decoded frame, given the size the phone
 /// announced in its Config packet. Normally the decoded size. When
 /// the announced and decoded orientations disagree (one landscape,
@@ -149,20 +217,58 @@ fn i420_to_bgr24(
     dst_height: usize,
     out: &mut Vec<u8>,
 ) {
+    i420_to_bgr24_rect(
+        width, height, y, y_stride, u, u_stride, v, v_stride, dst_width, dst_height, 0, 0,
+        dst_width, dst_height, out,
+    );
+}
+
+/// Like `i420_to_bgr24`, but the picture is scaled into the
+/// rectangle (`rect_x`, `rect_y`, `rect_width`, `rect_height`)
+/// inside a `dst_width`x`dst_height` canvas pre-filled with the
+/// dark placeholder colour: pillarbox/letterbox bars, never a
+/// stretched picture and never a format change.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // Windows runtime + tests
+fn i420_to_bgr24_rect(
+    width: usize,
+    height: usize,
+    y: &[u8],
+    y_stride: usize,
+    u: &[u8],
+    u_stride: usize,
+    v: &[u8],
+    v_stride: usize,
+    dst_width: usize,
+    dst_height: usize,
+    rect_x: usize,
+    rect_y: usize,
+    rect_width: usize,
+    rect_height: usize,
+    out: &mut Vec<u8>,
+) {
     out.clear();
-    out.resize(dst_width * dst_height * 3, 0);
-    if width == 0 || height == 0 || dst_width == 0 || dst_height == 0 {
+    out.resize(dst_width * dst_height * 3, 24);
+    if width == 0 || height == 0 || rect_width == 0 || rect_height == 0 {
         return;
     }
     let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
     let sample = |plane: &[u8], stride: usize, x: usize, row: usize, fallback: u8| -> i32 {
         plane.get(row * stride + x).copied().unwrap_or(fallback) as i32
     };
-    for dst_row in 0..dst_height {
-        let src_row = (dst_row * height / dst_height).min(height - 1);
+    for rect_row in 0..rect_height {
+        let dst_row = rect_y + rect_row;
+        if dst_row >= dst_height {
+            break;
+        }
+        let src_row = (rect_row * height / rect_height).min(height - 1);
         let chroma_row = (src_row / 2).min(ch - 1);
-        for dst_col in 0..dst_width {
-            let src_col = (dst_col * width / dst_width).min(width - 1);
+        for rect_col in 0..rect_width {
+            let dst_col = rect_x + rect_col;
+            if dst_col >= dst_width {
+                break;
+            }
+            let src_col = (rect_col * width / rect_width).min(width - 1);
             let chroma_col = (src_col / 2).min(cw - 1);
             let luma = sample(y, y_stride, src_col, src_row, 16);
             let cb = sample(u, u_stride, chroma_col, chroma_row, 128) - 128;
@@ -211,6 +317,12 @@ pub struct VirtualWebcam {
     sender: Option<windows_vcam::Sender>,
     #[cfg(target_os = "windows")]
     bgr: Vec<u8>,
+    /// Last canvas frame sent (Windows BGR / Linux packed I420) and
+    /// when, so `tick()` can keep frames flowing while the phone
+    /// encoder restarts on rotation instead of the consumer seeing
+    /// the device stall and dropping it.
+    last_frame: Vec<u8>,
+    last_sent: Option<std::time::Instant>,
 }
 
 impl Default for VirtualWebcam {
@@ -234,6 +346,8 @@ impl VirtualWebcam {
             sender: None,
             #[cfg(target_os = "windows")]
             bgr: Vec::new(),
+            last_frame: Vec::new(),
+            last_sent: None,
         }
     }
 
@@ -283,6 +397,8 @@ impl VirtualWebcam {
             {
                 self.sender = None;
             }
+            self.last_frame.clear();
+            self.last_sent = None;
             self.status.clear();
             return;
         }
@@ -341,14 +457,18 @@ impl VirtualWebcam {
             // Rotation correction: if the phone announced the other
             // orientation, scale to the announced aspect so the
             // picture is not squeezed (see display_dims).
+            // Fixed canvas: rotation changes only the fitted
+            // rectangle inside 1920x1080, never the device format,
+            // so consumer apps keep the selected camera across a
+            // phone rotation (ADB and Wi-Fi alike).
             let (disp_w, disp_h) = display_dims(self.announced, (width, height));
-            let (dst_width, dst_height) = capped_dims(disp_w, disp_h);
-            if let Err(error) = sender.ensure_camera(dst_width, dst_height) {
+            let (rect_x, rect_y, rect_w, rect_h) = canvas_fit_rect(disp_w, disp_h);
+            if let Err(error) = sender.ensure_camera(VCAM_CANVAS.0, VCAM_CANVAS.1) {
                 self.status = format!("Virtual webcam failed: {error}");
                 self.sender = None;
                 return;
             }
-            i420_to_bgr24(
+            i420_to_bgr24_rect(
                 width,
                 height,
                 y,
@@ -357,20 +477,38 @@ impl VirtualWebcam {
                 u_stride,
                 v,
                 v_stride,
-                dst_width,
-                dst_height,
+                VCAM_CANVAS.0,
+                VCAM_CANVAS.1,
+                rect_x,
+                rect_y,
+                rect_w,
+                rect_h,
                 &mut self.bgr,
             );
             sender.send_frame(&self.bgr);
+            self.last_frame.clone_from(&self.bgr);
+            self.last_sent = Some(std::time::Instant::now());
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-            self.buffer.clear();
-            self.buffer.reserve(width * height + 2 * cw * ch);
-            pack(&mut self.buffer, y, y_stride, width, height);
-            pack(&mut self.buffer, u, u_stride, cw, ch);
-            pack(&mut self.buffer, v, v_stride, cw, ch);
+            // Same fixed canvas as Windows: v4l2loopback consumers
+            // also drop the device when its format changes.
+            let (disp_w, disp_h) = display_dims(self.announced, (width, height));
+            let rect = canvas_fit_rect(disp_w, disp_h);
+            i420_canvas(
+                width,
+                height,
+                y,
+                y_stride,
+                u,
+                u_stride,
+                v,
+                v_stride,
+                rect,
+                &mut self.buffer,
+            );
+            self.last_frame.clone_from(&self.buffer);
+            self.last_sent = Some(std::time::Instant::now());
         }
         #[cfg(target_os = "linux")]
         {
@@ -381,9 +519,9 @@ impl VirtualWebcam {
                 }
             }
             if let Some(device) = &mut self.device {
-                if self.device_format != (width, height) {
-                    match linux::set_format(device, width, height) {
-                        Ok(()) => self.device_format = (width, height),
+                if self.device_format != VCAM_CANVAS {
+                    match linux::set_format(device, VCAM_CANVAS.0, VCAM_CANVAS.1) {
+                        Ok(()) => self.device_format = VCAM_CANVAS,
                         Err(error) => {
                             self.status = format!("v4l2loopback format failed: {error}");
                             self.device = None;
@@ -400,6 +538,103 @@ impl VirtualWebcam {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = &self.buffer;
+        }
+    }
+}
+
+impl VirtualWebcam {
+    /// Keeps frames flowing while no phone frame arrives (encoder
+    /// restart on rotation, reconnect): resends the last canvas
+    /// frame, or the dark placeholder before the first frame, at
+    /// most every 200 ms. The format never changes, so consumers
+    /// see a brief freeze/placeholder instead of a dropped device.
+    pub fn tick(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let due = self
+            .last_sent
+            .is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_millis(200));
+        if !due {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if self.last_frame.is_empty() {
+                self.last_frame = placeholder_bgr24(VCAM_CANVAS.0, VCAM_CANVAS.1);
+            }
+            if let Some(sender) = &mut self.sender {
+                if sender.ensure_camera(VCAM_CANVAS.0, VCAM_CANVAS.1).is_ok() {
+                    sender.send_frame(&self.last_frame.clone());
+                    self.last_sent = Some(std::time::Instant::now());
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.last_frame.is_empty() {
+                let (w, h) = VCAM_CANVAS;
+                let mut frame = vec![24u8; w * h];
+                frame.resize(w * h * 3 / 2, 128);
+                self.last_frame = frame;
+            }
+            if let Some(device) = &mut self.device {
+                if self.device_format == VCAM_CANVAS
+                    && device.write_all(&self.last_frame.clone()).is_ok()
+                {
+                    self.last_sent = Some(std::time::Instant::now());
+                }
+            }
+        }
+    }
+}
+
+/// Scales one I420 frame into the fixed canvas (packed YU12,
+/// pillarbox/letterbox bars Y=24, neutral chroma), nearest
+/// neighbour. Output size is always `VCAM_CANVAS`.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // Linux runtime + tests
+fn i420_canvas(
+    width: usize,
+    height: usize,
+    y: &[u8],
+    y_stride: usize,
+    u: &[u8],
+    u_stride: usize,
+    v: &[u8],
+    v_stride: usize,
+    rect: (usize, usize, usize, usize),
+    out: &mut Vec<u8>,
+) {
+    let (canvas_w, canvas_h) = VCAM_CANVAS;
+    let (rect_x, rect_y, rect_w, rect_h) = rect;
+    out.clear();
+    out.resize(canvas_w * canvas_h, 24);
+    out.resize(canvas_w * canvas_h * 3 / 2, 128);
+    if width == 0 || height == 0 || rect_w == 0 || rect_h == 0 {
+        return;
+    }
+    let sample = |plane: &[u8], stride: usize, x: usize, row: usize, fallback: u8| -> u8 {
+        plane.get(row * stride + x).copied().unwrap_or(fallback)
+    };
+    for row in 0..rect_h {
+        let src_row = (row * height / rect_h).min(height - 1);
+        for col in 0..rect_w {
+            let src_col = (col * width / rect_w).min(width - 1);
+            out[(rect_y + row) * canvas_w + rect_x + col] =
+                sample(y, y_stride, src_col, src_row, 16);
+        }
+    }
+    let (cw, ch) = (canvas_w / 2, canvas_h / 2);
+    let u_offset = canvas_w * canvas_h;
+    let v_offset = u_offset + cw * ch;
+    for row in 0..rect_h / 2 {
+        let src_row = ((row * 2) * height / rect_h / 2).min(height.div_ceil(2) - 1);
+        for col in 0..rect_w / 2 {
+            let src_col = ((col * 2) * width / rect_w / 2).min(width.div_ceil(2) - 1);
+            let index = (rect_y / 2 + row) * cw + rect_x / 2 + col;
+            out[u_offset + index] = sample(u, u_stride, src_col, src_row, 128);
+            out[v_offset + index] = sample(v, v_stride, src_col, src_row, 128);
         }
     }
 }
@@ -472,7 +707,7 @@ pub fn unregister() -> Result<(), String> {
     }
 }
 
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))] // tests only now
 fn pack(out: &mut Vec<u8>, plane: &[u8], stride: usize, width: usize, height: usize) {
     for row in plane.chunks(stride).take(height) {
         out.extend_from_slice(&row[..width.min(row.len())]);
@@ -542,8 +777,9 @@ mod windows_vcam {
     use std::path::PathBuf;
 
     use super::{
-        category_instance_key, clsid_key, inproc_server_key, placeholder_bgr24, VCAM_CLSID,
-        VCAM_FRIENDLY_NAME, VCAM_MERIT,
+        category_instance_key, clsid_key, inproc_server_key, instances_to_delete,
+        placeholder_bgr24, CategoryInstance, VCAM_CANVAS, VCAM_CLSID, VCAM_FRIENDLY_NAME,
+        VCAM_MERIT,
     };
 
     /// Filter DLL compiled by `build.rs` (MSVC) and embedded in the
@@ -554,7 +790,9 @@ mod windows_vcam {
 
     /// Size of the camera created on enable, before the first phone
     /// frame fixes the real (capped) size.
-    const PLACEHOLDER_DIMS: (usize, usize) = (1280, 720);
+    /// The camera is created once at the fixed canvas size and
+    /// never recreated at another size (see `VCAM_CANVAS`).
+    const PLACEHOLDER_DIMS: (usize, usize) = VCAM_CANVAS;
 
     type CreateCameraFn = unsafe extern "C" fn(i32, i32, f32) -> *mut c_void;
     type DeleteCameraFn = unsafe extern "C" fn(*mut c_void);
@@ -640,10 +878,11 @@ mod windows_vcam {
             }
         }
 
-        /// Creates the camera, or recreates it when the (capped)
-        /// frame size changed. A consumer app that already connected
-        /// at the old size keeps that size until it reconnects; that
-        /// is a softcam limitation, not something to hide.
+        /// Creates the camera once at the fixed canvas size.
+        /// Callers always pass `VCAM_CANVAS`, so the camera is
+        /// never recreated on rotation: recreating it at swapped
+        /// dimensions made consumer apps drop the device until
+        /// reselection.
         pub fn ensure_camera(&mut self, width: usize, height: usize) -> Result<(), String> {
             if !self.camera.is_null() && self.dims == (width, height) {
                 return Ok(());
@@ -825,6 +1064,16 @@ mod windows_vcam {
             data_len: *mut u32,
         ) -> i32;
         fn RegDeleteTreeW(key: *mut c_void, sub_key: *const u16) -> i32;
+        fn RegEnumKeyExW(
+            key: *mut c_void,
+            index: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            last_write: *mut c_void,
+        ) -> i32;
         fn RegCloseKey(key: *mut c_void) -> i32;
     }
 
@@ -1382,12 +1631,120 @@ mod windows_vcam {
         }
     }
 
+    /// Every DirectShow video-input category instance in one hive.
+    fn list_category_instances(hive: *mut c_void) -> Vec<CategoryInstance> {
+        let parent = format!(
+            r"Software\Classes\CLSID\{}\Instance",
+            super::VIDEO_INPUT_CATEGORY_CLSID
+        );
+        let Some(key) = open_key(hive, &parent) else {
+            return Vec::new();
+        };
+        let mut instances = Vec::new();
+        for index in 0..1024u32 {
+            let mut name = vec![0u16; 512];
+            let mut name_len = name.len() as u32;
+            let status = unsafe {
+                RegEnumKeyExW(
+                    key.0,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if status != ERROR_SUCCESS {
+                break; // ERROR_NO_MORE_ITEMS or unreadable: stop.
+            }
+            let name = String::from_utf16_lossy(&name[..name_len as usize]);
+            let instance = open_key(hive, &format!(r"{parent}\{name}"));
+            instances.push(CategoryInstance {
+                hive: hive_name(hive),
+                clsid: instance
+                    .as_ref()
+                    .and_then(|key| query_string(key, Some("CLSID"))),
+                friendly_name: instance
+                    .as_ref()
+                    .and_then(|key| query_string(key, Some("FriendlyName"))),
+                name,
+            });
+        }
+        instances
+    }
+
+    /// Deletes every duplicate "Camera Link" category instance so
+    /// the camera is listed exactly once (see
+    /// `instances_to_delete`), plus the per-user COM registration
+    /// and DLL when a machine registration exists. Verified by
+    /// re-enumerating: returns a warning when a duplicate could
+    /// not be removed instead of silently leaving it listed twice.
+    /// HKLM duplicates need the elevated helper, so from the
+    /// unelevated app they are reported, not hidden.
+    fn dedupe_registrations() -> Option<String> {
+        let mut instances = list_category_instances(HKEY_LOCAL_MACHINE);
+        instances.extend(list_category_instances(HKEY_CURRENT_USER));
+        let machine = instances
+            .iter()
+            .any(|i| i.hive == "HKLM" && i.name == VCAM_CLSID);
+        for (hive_name_str, name) in instances_to_delete(&instances) {
+            let hive = if hive_name_str == "HKLM" {
+                HKEY_LOCAL_MACHINE
+            } else {
+                HKEY_CURRENT_USER
+            };
+            let parent = format!(
+                r"Software\Classes\CLSID\{}\Instance",
+                super::VIDEO_INPUT_CATEGORY_CLSID
+            );
+            if let Err(error) = delete_tree(hive, &parent, &name) {
+                link_core::log(&format!("vcam dedupe: {error}"));
+            }
+        }
+        if machine {
+            // Per-user COM registration/DLL would shadow nothing
+            // once HKLM is canonical, but leaving them invites the
+            // duplicate listing back; remove both.
+            let _ = delete_tree(HKEY_CURRENT_USER, r"Software\Classes\CLSID", VCAM_CLSID);
+            if let Ok(path) = dll_path() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let mut remaining = list_category_instances(HKEY_LOCAL_MACHINE);
+        remaining.extend(list_category_instances(HKEY_CURRENT_USER));
+        let duplicates = instances_to_delete(&remaining);
+        if duplicates.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "A duplicate Camera Link registration could not be removed ({});                  use \"Register virtual webcam for all apps\" and approve the                  administrator prompt so it can be cleaned up.",
+                duplicates
+                    .iter()
+                    .map(|(hive, name)| format!("{hive} Instance\\{name}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        }
+    }
+
     /// Diagnostics for the UI, read from the registry as it is now.
     pub fn diagnostics() -> String {
         let system = read_registration(HKEY_LOCAL_MACHINE);
         let user = read_registration(HKEY_CURRENT_USER);
+        let mut instances = list_category_instances(HKEY_LOCAL_MACHINE);
+        instances.extend(list_category_instances(HKEY_CURRENT_USER));
+        let listed = instances
+            .iter()
+            .filter(|i| {
+                i.clsid.as_deref() == Some(VCAM_CLSID)
+                    || i.friendly_name.as_deref() == Some(VCAM_FRIENDLY_NAME)
+            })
+            .count();
         format!(
-            "{}\n{}\nCategory {} Instance\\{}; DLL architecture {} \
+            "{}\n{}\nCategory {} Instance\\{}; listed {listed} time(s) \
+             (must be exactly 1); DLL architecture {} \
              ({}-bit apps only; 32-bit apps cannot use it).",
             system.describe("System (HKLM, enumerated by Meet/OBS)"),
             user.describe("Per-user (HKCU, fallback only)"),
@@ -1424,21 +1781,30 @@ mod windows_vcam {
     /// a plain warning instead of a false success. Without
     /// `elevate` (decoder thread) no prompt is shown.
     pub fn ensure_registered(elevate: bool) -> Result<(std::path::PathBuf, String), String> {
+        // Serialize the UI registration action and the decoder
+        // thread's Sender::start: without this, the decoder could
+        // write the per-user fallback after the elevated cleanup
+        // deleted it (its system check ran before HKLM existed),
+        // leaving HKCU + HKLM instances and the camera listed
+        // twice. The check is re-done inside the lock.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        ensure_registered_locked(elevate)
+    }
+
+    fn ensure_registered_locked(elevate: bool) -> Result<(std::path::PathBuf, String), String> {
         if EMBEDDED_DLL.is_empty() {
             return Err("this build does not embed the virtual webcam filter DLL \
                  (CAMERA_LINK_VCAM_DLL was an empty placeholder)."
                 .into());
         }
         if let Some(dll) = system_registration_current() {
-            // A stale per-user entry from 0.3.1 would shadow nothing
-            // once HKLM is right, but remove it so diagnostics and
-            // COM activation stay unambiguous.
-            let _ = unregister_hive(HKEY_CURRENT_USER);
+            let warning = dedupe_registrations().unwrap_or_default();
             return Ok((
                 dll.clone(),
                 format!(
                     "Virtual webcam \"{VCAM_FRIENDLY_NAME}\" is registered system-wide ({}); \
-                     select it in Meet, OBS or another DirectShow app.",
+                     select it in Meet, OBS or another DirectShow app. {warning}",
                     dll.display()
                 ),
             ));
@@ -1451,13 +1817,13 @@ mod windows_vcam {
                     // registration written to the wrong place was
                     // exactly the 0.3.1 failure.
                     if let Some(dll) = system_registration_current() {
-                        let _ = unregister_hive(HKEY_CURRENT_USER);
+                        let warning = dedupe_registrations().unwrap_or_default();
                         return Ok((
                             dll.clone(),
                             format!(
                                 "Virtual webcam \"{VCAM_FRIENDLY_NAME}\" registered system-wide ({}); \
                                  select it in Meet, OBS or another DirectShow app. \
-                                 If an app was already open, restart it to refresh its camera list.",
+                                 If an app was already open, restart it to refresh its camera list. {warning}",
                                 dll.display()
                             ),
                         ));
@@ -1522,6 +1888,7 @@ mod windows_vcam {
             }
         }
         unregister_hive(HKEY_CURRENT_USER)?;
+        let _ = dedupe_registrations();
         if let Ok(path) = dll_path() {
             // Best effort: the file stays if another app has it
             // loaded, which is harmless once unregistered.
@@ -1607,7 +1974,7 @@ mod windows_vcam {
         }
         // The real registration path first (AMovieDllRegisterServer2
         // + IFilterMapper2::RegisterFilter into HKLM).
-        match call_dll_export(&dll, "DllRegisterServer") {
+        let result = match call_dll_export(&dll, "DllRegisterServer") {
             Ok(()) if read_registration(HKEY_LOCAL_MACHINE).points_at(&dll) => Ok(()),
             Ok(()) => {
                 link_core::log(
@@ -1622,7 +1989,15 @@ mod windows_vcam {
                 ));
                 register_in_hive(HKEY_LOCAL_MACHINE, &dll).map(|_| ())
             }
+        };
+        // Elevated here, so HKLM duplicates can actually be
+        // removed; the unelevated app only reports them.
+        if result.is_ok() {
+            if let Some(warning) = dedupe_registrations() {
+                link_core::log(&format!("vcam helper dedupe: {warning}"));
+            }
         }
+        result
     }
 
     fn unregister_system() -> Result<(), String> {
@@ -1891,6 +2266,126 @@ mod tests {
         assert_eq!(display_dims((1920, 1080), (1920, 1080)), (1920, 1080));
         // Unknown announced size: decoded size.
         assert_eq!(display_dims((0, 0), (1080, 1920)), (1080, 1920));
+    }
+
+    #[test]
+    fn canvas_format_is_stable_across_rotation() {
+        // Portrait and landscape phone frames fit the same fixed
+        // 1920x1080 canvas: the device format never swaps, so
+        // consumer apps keep the selected camera on rotation.
+        assert_eq!(VCAM_CANVAS, (1920, 1080));
+        assert_eq!(canvas_fit_rect(1920, 1080), (0, 0, 1920, 1080));
+        // Portrait 1080x1920 pillarboxed, centered, aspect kept.
+        let (x, y, w, h) = canvas_fit_rect(1080, 1920);
+        assert_eq!((y, h), (0, 1080));
+        assert_eq!(w, 604);
+        assert_eq!(x, (1920 - 604) / 2);
+        // 4K landscape and 720p portrait fit the same canvas.
+        assert_eq!(canvas_fit_rect(3840, 2160), (0, 0, 1920, 1080));
+        let (_, _, w, h) = canvas_fit_rect(720, 1280);
+        assert!(w < 1920 && h == 1080 && w % 4 == 0);
+        assert_eq!(canvas_fit_rect(0, 0), (0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn letterbox_pillarbox_bars_and_picture() {
+        // 2x4 portrait white frame into the canvas: bars dark,
+        // fitted rectangle white, output exactly canvas-sized.
+        let y = [235u8; 8];
+        let chroma = [128u8; 2];
+        let rect = canvas_fit_rect(1080, 1920);
+        let mut out = Vec::new();
+        i420_to_bgr24_rect(
+            2,
+            4,
+            &y,
+            2,
+            &chroma,
+            1,
+            &chroma,
+            1,
+            VCAM_CANVAS.0,
+            VCAM_CANVAS.1,
+            rect.0,
+            rect.1,
+            rect.2,
+            rect.3,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1920 * 1080 * 3);
+        assert_eq!(&out[0..3], &[24, 24, 24], "left bar");
+        let center = (540 * 1920 + 960) * 3;
+        assert_eq!(&out[center..center + 3], &[255, 255, 255], "picture");
+        let right = (540 * 1920 + 1919) * 3;
+        assert_eq!(&out[right..right + 3], &[24, 24, 24], "right bar");
+    }
+
+    #[test]
+    fn i420_canvas_is_always_canvas_sized() {
+        for (w, h) in [(1920usize, 1080usize), (1080, 1920), (720, 1280)] {
+            let y = vec![100u8; w * h];
+            let chroma = vec![128u8; w * h / 4];
+            let mut out = Vec::new();
+            i420_canvas(
+                w,
+                h,
+                &y,
+                w,
+                &chroma,
+                w / 2,
+                &chroma,
+                w / 2,
+                canvas_fit_rect(w, h),
+                &mut out,
+            );
+            assert_eq!(out.len(), 1920 * 1080 * 3 / 2, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn dedupe_keeps_only_canonical_machine_instance() {
+        let instance =
+            |hive, name: &str, clsid: Option<&str>, friendly: Option<&str>| CategoryInstance {
+                hive,
+                name: name.into(),
+                clsid: clsid.map(str::to_owned),
+                friendly_name: friendly.map(str::to_owned),
+            };
+        // 0.3.1 per-user + 0.3.2 machine: listed twice, delete HKCU.
+        let instances = vec![
+            instance("HKLM", VCAM_CLSID, Some(VCAM_CLSID), Some("Camera Link")),
+            instance("HKCU", VCAM_CLSID, Some(VCAM_CLSID), Some("Camera Link")),
+            instance("HKLM", "{OTHER}", Some("{OTHER}"), Some("Other Cam")),
+        ];
+        assert_eq!(
+            instances_to_delete(&instances),
+            vec![("HKCU", VCAM_CLSID.to_owned())]
+        );
+        // Stray named instance of ours in HKLM also goes.
+        let instances = vec![
+            instance("HKLM", VCAM_CLSID, Some(VCAM_CLSID), Some("Camera Link")),
+            instance("HKLM", "Camera Link", Some(VCAM_CLSID), Some("Camera Link")),
+        ];
+        assert_eq!(
+            instances_to_delete(&instances),
+            vec![("HKLM", "Camera Link".to_owned())]
+        );
+        // Per-user fallback alone: kept, listed exactly once.
+        let instances = vec![instance(
+            "HKCU",
+            VCAM_CLSID,
+            Some(VCAM_CLSID),
+            Some("Camera Link"),
+        )];
+        assert!(instances_to_delete(&instances).is_empty());
+        // Already single machine instance: nothing to delete.
+        let instances = vec![instance(
+            "HKLM",
+            VCAM_CLSID,
+            Some(VCAM_CLSID),
+            Some("Camera Link"),
+        )];
+        assert!(instances_to_delete(&instances).is_empty());
     }
 
     #[test]
