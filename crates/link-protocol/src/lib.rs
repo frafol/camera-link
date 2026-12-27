@@ -9,6 +9,9 @@
 //!  - audio config: `[19][sample_rate u32 BE][channels u8]` (raw PCM, 48 kHz;
 //!    the phone decides mono/stereo)
 //!  - audio frame:  `[20][pts us i64 BE][PCM s16le interleaved]`
+//!  - pairing token: `[22][token UTF-8 base64url]` (phone-to-desktop
+//!    only, first packet after a successful pairing-code handshake;
+//!    the desktop stores it and authenticates with it from then on)
 //!
 //! Desktop-to-phone control packets use types >= 16:
 //!  - hello:          `[16][utf8 json]`
@@ -25,11 +28,12 @@ pub const PACKET_SET_BITRATE: u8 = 18;
 pub const PACKET_AUDIO_CONFIG: u8 = 19;
 pub const PACKET_AUDIO_FRAME: u8 = 20;
 pub const PACKET_SET_AUDIO_ENABLED: u8 = 21;
+pub const PACKET_PAIRING_TOKEN: u8 = 22;
 
 /// Largest accepted packet. A 4K60 keyframe at 50 Mbps is well under this.
 pub const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Packet {
     Config {
         width: u16,
@@ -55,7 +59,62 @@ pub enum Packet {
         pcm_s16le: Vec<u8>,
     },
     SetAudioEnabled(bool),
+    /// Trusted-device token issued by the phone after pairing-code
+    /// auth. Never republished towards OBS and never logged.
+    PairingToken(String),
     Unknown(u8, Vec<u8>),
+}
+
+// Manual Debug: a pairing token must never reach a log line through
+// a stray `{:?}`, and frame payloads are far too large to print.
+impl std::fmt::Debug for Packet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config {
+                width,
+                height,
+                fps,
+                sps_pps,
+            } => f
+                .debug_struct("Config")
+                .field("width", width)
+                .field("height", height)
+                .field("fps", fps)
+                .field("sps_pps_len", &sps_pps.len())
+                .finish(),
+            Self::Frame { key, pts_us, data } => f
+                .debug_struct("Frame")
+                .field("key", key)
+                .field("pts_us", pts_us)
+                .field("data_len", &data.len())
+                .finish(),
+            Self::Hello(json) => f.debug_tuple("Hello").field(json).finish(),
+            Self::RequestKeyframe => f.write_str("RequestKeyframe"),
+            Self::SetBitrate(bps) => f.debug_tuple("SetBitrate").field(bps).finish(),
+            Self::AudioConfig {
+                sample_rate,
+                channels,
+            } => f
+                .debug_struct("AudioConfig")
+                .field("sample_rate", sample_rate)
+                .field("channels", channels)
+                .finish(),
+            Self::AudioFrame { pts_us, pcm_s16le } => f
+                .debug_struct("AudioFrame")
+                .field("pts_us", pts_us)
+                .field("pcm_len", &pcm_s16le.len())
+                .finish(),
+            Self::SetAudioEnabled(enabled) => {
+                f.debug_tuple("SetAudioEnabled").field(enabled).finish()
+            }
+            Self::PairingToken(_) => f.write_str("PairingToken(<redacted>)"),
+            Self::Unknown(kind, data) => f
+                .debug_tuple("Unknown")
+                .field(kind)
+                .field(&data.len())
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +195,12 @@ pub fn encode_packet(packet: &Packet) -> Vec<u8> {
         }
         Packet::SetAudioEnabled(enabled) => {
             vec![PACKET_SET_AUDIO_ENABLED, u8::from(*enabled)]
+        }
+        Packet::PairingToken(token) => {
+            let mut out = Vec::with_capacity(1 + token.len());
+            out.push(PACKET_PAIRING_TOKEN);
+            out.extend_from_slice(token.as_bytes());
+            out
         }
         Packet::Unknown(kind, data) => {
             let mut out = Vec::with_capacity(1 + data.len());
@@ -261,8 +326,32 @@ pub fn decode_packet(payload: &[u8]) -> Result<Packet, ProtocolError> {
             };
             Packet::SetAudioEnabled(value != 0)
         }
+        PACKET_PAIRING_TOKEN => {
+            // A malformed token must not kill an otherwise healthy
+            // stream: it degrades to Unknown and is simply not
+            // stored (the next connect asks for the code again).
+            match parse_pairing_token(rest) {
+                Some(token) => Packet::PairingToken(token),
+                None => Packet::Unknown(kind, rest.to_vec()),
+            }
+        }
         other => Packet::Unknown(other, rest.to_vec()),
     })
+}
+
+/// Validates a pairing-token payload: UTF-8 base64url (padding
+/// optional), sane length. Mirrors `link_core::pairing::is_valid_token`
+/// without coupling the crates.
+fn parse_pairing_token(rest: &[u8]) -> Option<String> {
+    if rest.is_empty() || rest.len() > 512 {
+        return None;
+    }
+    let token = std::str::from_utf8(rest).ok()?;
+    let valid = token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        && token.trim_end_matches('=').len() >= 8;
+    valid.then(|| token.to_string())
 }
 
 /// True when `bytes` plausibly begins a phone-to-desktop message: a sane
@@ -448,6 +537,44 @@ mod tests {
         assert_eq!(decoder.next_packet().unwrap(), Some(first));
         assert_eq!(decoder.next_packet().unwrap(), Some(second));
         assert_eq!(decoder.next_packet().unwrap(), None);
+    }
+
+    #[test]
+    fn pairing_token_packet_has_exact_wire_format() {
+        // Shared with the phone: type 22, then the token as UTF-8
+        // base64url, nothing else.
+        let token = "AbC-123_xYzAbC-123_xYz";
+        let packet = Packet::PairingToken(token.into());
+        let mut wire = vec![22u8];
+        wire.extend_from_slice(token.as_bytes());
+        assert_eq!(encode_packet(&packet), wire);
+        assert_eq!(decode_packet(&wire).unwrap(), packet);
+        // Padded base64url is accepted too.
+        assert_eq!(
+            decode_packet(b"\x16AbC-123_xYzAbC-123_xYz==").unwrap(),
+            Packet::PairingToken("AbC-123_xYzAbC-123_xYz==".into())
+        );
+    }
+
+    #[test]
+    fn malformed_pairing_token_degrades_to_unknown() {
+        // Empty, too short, non-base64url and non-UTF-8 payloads are
+        // ignored as Unknown instead of failing the stream.
+        for payload in [
+            vec![22u8],
+            b"\x16short".to_vec(),
+            b"\x16has spaces in the token!!".to_vec(),
+            vec![22, 0xFF, 0xFE, 0xFD],
+        ] {
+            assert!(
+                matches!(decode_packet(&payload).unwrap(), Packet::Unknown(22, _)),
+                "{payload:?}"
+            );
+        }
+        // The token packet is not a stream message for the OBS socket.
+        assert!(!starts_message(&encode_message(&Packet::PairingToken(
+            "AbC-123_xYzAbC-123_xYz".into()
+        ))));
     }
 
     #[test]
