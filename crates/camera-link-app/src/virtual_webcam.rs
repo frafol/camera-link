@@ -557,33 +557,36 @@ impl VirtualWebcam {
             .last_sent
             .is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_millis(200));
         if !due {
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if self.last_frame.is_empty() {
-                self.last_frame = placeholder_bgr24(VCAM_CANVAS.0, VCAM_CANVAS.1);
-            }
-            if let Some(sender) = &mut self.sender {
-                if sender.ensure_camera(VCAM_CANVAS.0, VCAM_CANVAS.1).is_ok() {
-                    sender.send_frame(&self.last_frame.clone());
-                    self.last_sent = Some(std::time::Instant::now());
+            // Not due yet; the cfg blocks below are the whole body
+            // on Windows/Linux and empty elsewhere, so this cannot
+            // be an early return (clippy::needless_return on macOS).
+        } else {
+            #[cfg(target_os = "windows")]
+            {
+                if self.last_frame.is_empty() {
+                    self.last_frame = placeholder_bgr24(VCAM_CANVAS.0, VCAM_CANVAS.1);
+                }
+                if let Some(sender) = &mut self.sender {
+                    if sender.ensure_camera(VCAM_CANVAS.0, VCAM_CANVAS.1).is_ok() {
+                        sender.send_frame(&self.last_frame.clone());
+                        self.last_sent = Some(std::time::Instant::now());
+                    }
                 }
             }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if self.last_frame.is_empty() {
-                let (w, h) = VCAM_CANVAS;
-                let mut frame = vec![24u8; w * h];
-                frame.resize(w * h * 3 / 2, 128);
-                self.last_frame = frame;
-            }
-            if let Some(device) = &mut self.device {
-                if self.device_format == VCAM_CANVAS
-                    && device.write_all(&self.last_frame.clone()).is_ok()
-                {
-                    self.last_sent = Some(std::time::Instant::now());
+            #[cfg(target_os = "linux")]
+            {
+                if self.last_frame.is_empty() {
+                    let (w, h) = VCAM_CANVAS;
+                    let mut frame = vec![24u8; w * h];
+                    frame.resize(w * h * 3 / 2, 128);
+                    self.last_frame = frame;
+                }
+                if let Some(device) = &mut self.device {
+                    if self.device_format == VCAM_CANVAS
+                        && device.write_all(&self.last_frame.clone()).is_ok()
+                    {
+                        self.last_sent = Some(std::time::Instant::now());
+                    }
                 }
             }
         }
